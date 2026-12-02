@@ -20,25 +20,28 @@ const remainingCountText = document.getElementById("remainingCount");
 const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
 const IMAGE_LIMIT = 45;
-const STAGES = [
-    {key:"FRONT", count:5, instruction:"Please look straight at the camera.", hint:"Look straight", confirmation:"Good! Your straight-on images have been captured."},
-    {key:"LEFT", count:8, instruction:"Slowly turn your head towards the left.", hint:"Slowly move your face towards the left", confirmation:"Good! Your left angle images have been captured."},
-    {key:"RIGHT", count:8, instruction:"Now slowly turn your head towards the right.", hint:"Slowly move your face towards the right", confirmation:"Good! Your right angle images have been captured."},
-    {key:"UP", count:8, instruction:"Slowly move your head upwards.", hint:"Slowly move your face up", confirmation:"Good! Your upward angle images have been captured."},
-    {key:"DOWN", count:8, instruction:"Now slowly move your head downwards.", hint:"Slowly move your face down", confirmation:"Good! Your downward angle images have been captured."},
-    {key:"DEPTH", count:8, instruction:"Move slightly closer to the camera and then move back.", hint:"Move slightly closer, then move back", confirmation:"Good! Your closer and farther images have been captured."}
-];
-const STAGE_LIMITS = STAGES.reduce((sum, stage) => sum + stage.count, 0);
+const CAPTURE_INTERVAL_MS = 420;
+const MAX_PENDING_IMAGES = 3;
+const fingerprintCanvas = document.createElement("canvas");
+fingerprintCanvas.width = 8;
+fingerprintCanvas.height = 8;
+const fingerprintContext = fingerprintCanvas.getContext("2d", {willReadFrequently:true});
+const qualityCanvas = document.createElement("canvas");
+qualityCanvas.width = 80;
+qualityCanvas.height = 60;
+const qualityContext = qualityCanvas.getContext("2d", {willReadFrequently:true});
 
 let stream = null;
 let faceLandmarker = null;
+let faceModelPromise = null;
 let running = false;
-let busy = false;
+let processingFrame = false;
+let capturePreparing = false;
+let uploadQueue = [];
+let uploadWorkerRunning = false;
+let reservedNames = new Set();
 let count = 0;
-let stageIndex = 0;
 let savedNames = new Set();
-let neutralPitch = null;
-let neutralPitchSamples = [];
 let browserSupabasePromise = null;
 let lastSpokenText = "";
 let lastSpokenAt = 0;
@@ -47,45 +50,18 @@ let voiceActive = false;
 let lastAcceptedMetrics = null;
 let lastAcceptedFingerprint = null;
 let lastCaptureAt = 0;
-let depthBaseline = null;
 let retryAfter = 0;
-let faceMissingSpokenAt = 0;
-let lastQualityPromptAt = 0;
+let lastQualityCheckAt = 0;
+let lastDetectionAt = 0;
+let observedPoses = new Set();
+let latestQualityGood = false;
+let faceWidthBaseline = null;
 
 let captureOwner = null;
 try {
     captureOwner = JSON.parse(sessionStorage.getItem("faceCaptureOwner") || "null");
 } catch {
     captureOwner = null;
-}
-
-function stageForSavedImages(names) {
-    let firstMissing = IMAGE_LIMIT + 1;
-    for (let number = 1; number <= IMAGE_LIMIT; number++) {
-        if (!names.has("image_" + String(number).padStart(3, "0") + ".jpg")) {
-            firstMissing = number;
-            break;
-        }
-    }
-    if (firstMissing > IMAGE_LIMIT) return STAGES.length;
-    let firstInStage = 1;
-    for (let index = 0; index < STAGES.length; index++) {
-        firstInStage += STAGES[index].count;
-        if (firstMissing < firstInStage) return index;
-    }
-    return STAGES.length;
-}
-
-function stageCount() {
-    if (stageIndex >= STAGES.length) return 0;
-    let start = 1;
-    for (let index = 0; index < stageIndex; index++) start += STAGES[index].count;
-    const end = start + STAGES[stageIndex].count;
-    let stageSaved = 0;
-    for (let number = start; number < end; number++) {
-        if (savedNames.has("image_" + String(number).padStart(3, "0") + ".jpg")) stageSaved++;
-    }
-    return stageSaved;
 }
 
 function setProgress() {
@@ -97,12 +73,11 @@ function setProgress() {
     captureCountText.textContent = "Images captured: " + safeCount + "/" + IMAGE_LIMIT;
     remainingCountText.textContent = "Images remaining: " + (IMAGE_LIMIT - safeCount);
     stageProgress.textContent = safeCount >= IMAGE_LIMIT
-        ? "All 6 capture stages complete"
-        : "Stage " + (stageIndex + 1) + " of 6 — " + STAGES[stageIndex].key + " (" + stageCount() + "/" + STAGES[stageIndex].count + ")";
+        ? "45 images verified and saved"
+        : "Current Activity: " + (running ? "Continuous Face Capture" : "Ready to capture");
     document.querySelectorAll(".pose-status[data-stage]").forEach(item => {
-        const index = STAGES.findIndex(stage => stage.key === item.dataset.stage);
-        item.classList.toggle("is-complete", index >= 0 && index < stageIndex);
-        item.classList.toggle("is-active", index === stageIndex && safeCount < IMAGE_LIMIT);
+        item.classList.toggle("is-complete", observedPoses.has(item.dataset.stage));
+        item.classList.remove("is-active");
     });
 }
 
@@ -146,15 +121,6 @@ function setInstruction(text, speakText = false, forceVoice = false) {
     if (speakText) speak(text, forceVoice);
 }
 
-function stagePrompt(index, repeat = false) {
-    if (index >= STAGES.length) return;
-    const stage = STAGES[index];
-    const prompt = stage.key === "FRONT"
-        ? "Please look straight at the camera. Blink naturally and make a small smile."
-        : stage.instruction;
-    setInstruction(repeat ? "Please follow the instruction and move slowly. " + prompt : prompt, true, repeat);
-}
-
 function showError(error) {
     const message = error && error.message ? error.message : "Something went wrong.";
     cameraMessage.textContent = message;
@@ -176,7 +142,6 @@ async function refreshCaptureStatus() {
     });
     savedNames = new Set(status.captured_images || []);
     count = Math.min(savedNames.size, IMAGE_LIMIT);
-    stageIndex = stageForSavedImages(savedNames);
     lastAcceptedMetrics = null;
     lastAcceptedFingerprint = null;
     setProgress();
@@ -194,10 +159,15 @@ async function getBrowserSupabaseClient() {
     return browserSupabasePromise;
 }
 
-async function storeCapturedBlob(blob) {
-    let nextNumber = 1;
-    while (nextNumber <= IMAGE_LIMIT && savedNames.has("image_" + String(nextNumber).padStart(3, "0") + ".jpg")) nextNumber++;
-    const filename = "image_" + String(nextNumber).padStart(3, "0") + ".jpg";
+function nextAvailableFilename() {
+    for (let number = 1; number <= IMAGE_LIMIT; number++) {
+        const filename = "image_" + String(number).padStart(3, "0") + ".jpg";
+        if (!savedNames.has(filename) && !reservedNames.has(filename)) return filename;
+    }
+    return null;
+}
+
+async function storeCapturedBlob(blob, filename) {
     const credentials = {email:captureOwner.email, mobile:captureOwner.mobile, filename:filename};
     const signed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/upload-url", {
         method:"POST",
@@ -217,29 +187,70 @@ async function storeCapturedBlob(blob) {
     });
     savedNames.add(filename);
     count = savedNames.size;
-    const previousStage = stageIndex;
-    stageIndex = stageForSavedImages(savedNames);
-    lastAcceptedMetrics = null;
-    lastAcceptedFingerprint = null;
-    lastCaptureAt = performance.now();
     setProgress();
-    if (stageIndex > previousStage && stageIndex < STAGES.length) {
-        speak(STAGES[previousStage].confirmation, true);
-        window.setTimeout(() => { if (running) stagePrompt(stageIndex); }, 900);
-    } else if (count === IMAGE_LIMIT) {
+    cameraMessage.textContent = "Saved image " + count + " of " + IMAGE_LIMIT + " to private storage.";
+    if (count === IMAGE_LIMIT) {
         running = false;
         stopCameraTracks();
-        setInstruction("Congratulations! Your face registration has been completed successfully.", true, true);
+        setInstruction("Your face registration is complete. All 45 images are saved.");
         cameraMessage.textContent = "All 45 images have been confirmed in private storage.";
         startButton.disabled = true;
         stopButton.disabled = true;
-    } else {
-        setInstruction("Captured " + stageCount() + "/" + STAGES[stageIndex].count + " for this angle. " + STAGES[stageIndex].instruction);
     }
 }
 
+async function drainUploadQueue() {
+    if (uploadWorkerRunning) return;
+    uploadWorkerRunning = true;
+    while (uploadQueue.length) {
+        const item = uploadQueue.shift();
+        try {
+            await storeCapturedBlob(item.blob, item.filename);
+            reservedNames.delete(item.filename);
+        } catch (error) {
+            cameraMessage.textContent = error.message || "Image could not be saved. Please keep moving naturally; capture will retry.";
+            retryAfter = performance.now() + 1000;
+            try {
+                const status = await refreshCaptureStatus();
+                reservedNames.delete(item.filename);
+                if (status.complete) {
+                    running = false;
+                    stopCameraTracks();
+                    setInstruction("Your face registration is complete. All 45 images are saved.");
+                }
+            } catch {
+                // Keep the filename reserved until status can be checked, so a
+                // completed upload is never overwritten after a lost response.
+            }
+            console.error("Face capture upload failed", error);
+        }
+    }
+    uploadWorkerRunning = false;
+}
+
+function queueCurrentFrame(metrics, fingerprint) {
+    if (capturePreparing || reservedNames.size >= MAX_PENDING_IMAGES) return;
+    const filename = nextAvailableFilename();
+    if (!filename) return;
+    capturePreparing = true;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(video.videoWidth, 640);
+    canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
+    const context = canvas.getContext("2d", {willReadFrequently:false});
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(blob => {
+        capturePreparing = false;
+        if (!blob) return;
+        reservedNames.add(filename);
+        lastAcceptedMetrics = metrics;
+        lastAcceptedFingerprint = fingerprint;
+        lastCaptureAt = performance.now();
+        uploadQueue.push({blob, filename});
+        void drainUploadQueue();
+    }, "image/jpeg", 0.88);
+}
+
 async function loadFaceModel() {
-    instruction.textContent = "Loading face detection model...";
     const vision = await FilesetResolver.forVisionTasks(
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
     );
@@ -254,6 +265,17 @@ async function loadFaceModel() {
         minFacePresenceConfidence:0.65,
         minTrackingConfidence:0.65
     });
+}
+
+function ensureFaceModel() {
+    if (faceLandmarker) return Promise.resolve();
+    if (!faceModelPromise) {
+        faceModelPromise = loadFaceModel().catch(error => {
+            faceModelPromise = null;
+            throw error;
+        });
+    }
+    return faceModelPromise;
 }
 
 function getPoseMetrics(landmarks) {
@@ -277,13 +299,16 @@ function getPoseMetrics(landmarks) {
     };
 }
 
-function detectHeadPosition(metrics) {
-    const verticalDelta = metrics.pitch - (neutralPitch === null ? 0.365 : neutralPitch);
-    if (metrics.yaw < -0.15) return "RIGHT";
-    if (metrics.yaw > 0.15) return "LEFT";
-    if (verticalDelta < -0.045) return "UP";
-    if (verticalDelta > 0.045) return "DOWN";
-    return "FRONT";
+function observePose(metrics) {
+    const previousCount = observedPoses.size;
+    if (metrics.yaw < -0.10) observedPoses.add("RIGHT");
+    else if (metrics.yaw > 0.10) observedPoses.add("LEFT");
+    else observedPoses.add("FRONT");
+    if (metrics.pitch < 0.32) observedPoses.add("UP");
+    if (metrics.pitch > 0.41) observedPoses.add("DOWN");
+    if (faceWidthBaseline === null) faceWidthBaseline = metrics.width;
+    if (metrics.width > faceWidthBaseline * 1.08 || metrics.width < faceWidthBaseline * 0.92) observedPoses.add("DEPTH");
+    if (observedPoses.size !== previousCount) setProgress();
 }
 
 function poseDiversity(previous, next) {
@@ -296,12 +321,8 @@ function poseDiversity(previous, next) {
 }
 
 function frameFingerprint(source) {
-    const canvas = document.createElement("canvas");
-    canvas.width = 8;
-    canvas.height = 8;
-    const context = canvas.getContext("2d", {willReadFrequently:true});
-    context.drawImage(source, 0, 0, 8, 8);
-    const pixels = context.getImageData(0, 0, 8, 8).data;
+    fingerprintContext.drawImage(source, 0, 0, 8, 8);
+    const pixels = fingerprintContext.getImageData(0, 0, 8, 8).data;
     const gray = [];
     for (let i = 0; i < pixels.length; i += 4) gray.push((pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3);
     return gray;
@@ -316,11 +337,11 @@ function fingerprintDifference(a, b) {
 
 function qualityChecks(metrics, source) {
     if (metrics.width < 0.13 || metrics.height < 0.13) {
-        faceStatus.textContent = "Face: Too far away — move closer";
+        faceStatus.textContent = "Face Detection: Too far away — move closer";
         return false;
     }
     if (metrics.width > 0.82 || metrics.height > 0.9) {
-        faceStatus.textContent = "Face: Too close — move back";
+        faceStatus.textContent = "Face Detection: Too close — move back";
         return false;
     }
     if (!checkLighting(source) || !checkBlur(source)) return false;
@@ -328,12 +349,8 @@ function qualityChecks(metrics, source) {
 }
 
 function checkLighting(source) {
-    const canvas = document.createElement("canvas");
-    canvas.width = 80;
-    canvas.height = 60;
-    const context = canvas.getContext("2d", {willReadFrequently:true});
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
-    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    qualityContext.drawImage(source, 0, 0, qualityCanvas.width, qualityCanvas.height);
+    const data = qualityContext.getImageData(0, 0, qualityCanvas.width, qualityCanvas.height).data;
     let brightness = 0;
     for (let index = 0; index < data.length; index += 4) brightness += (data[index] + data[index + 1] + data[index + 2]) / 3;
     const average = brightness / (data.length / 4);
@@ -344,12 +361,8 @@ function checkLighting(source) {
 }
 
 function checkBlur(source) {
-    const canvas = document.createElement("canvas");
-    canvas.width = 80;
-    canvas.height = 60;
-    const context = canvas.getContext("2d", {willReadFrequently:true});
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
-    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    qualityContext.drawImage(source, 0, 0, qualityCanvas.width, qualityCanvas.height);
+    const pixels = qualityContext.getImageData(0, 0, qualityCanvas.width, qualityCanvas.height).data;
     const gray = new Float32Array(80 * 60);
     for (let i = 0; i < gray.length; i++) {
         const j = i * 4;
@@ -358,8 +371,8 @@ function checkBlur(source) {
     let sum = 0;
     let squares = 0;
     let samples = 0;
-    for (let y = 1; y < 59; y++) {
-        for (let x = 1; x < 79; x++) {
+    for (let y = 1; y < qualityCanvas.height - 1; y++) {
+        for (let x = 1; x < qualityCanvas.width - 1; x++) {
             const index = y * 80 + x;
             const lap = gray[index - 80] + gray[index + 80] + gray[index - 1] + gray[index + 1] - 4 * gray[index];
             sum += lap;
@@ -375,122 +388,46 @@ function checkBlur(source) {
     return good;
 }
 
-function stageTargetSatisfied(stage, metrics) {
-    const position = detectHeadPosition(metrics);
-    if (stage.key === "DEPTH") {
-        const targetCloser = stageCount() % 2 === 0;
-        if (depthBaseline === null) depthBaseline = metrics.width;
-        return targetCloser ? metrics.width >= depthBaseline * 1.045 : metrics.width <= depthBaseline * 0.955;
-    }
-    return position === stage.key;
-}
-
 function shouldCapture(metrics, fingerprint, now) {
-    if (now - lastCaptureAt < 500) return false;
+    if (now - lastCaptureAt < CAPTURE_INTERVAL_MS) return false;
     if (!lastAcceptedMetrics) return true;
     const poseDelta = poseDiversity(lastAcceptedMetrics, metrics);
     const frameDelta = fingerprintDifference(lastAcceptedFingerprint, fingerprint);
-    if (STAGES[stageIndex].key === "FRONT") return poseDelta >= 0.018 || frameDelta >= 0.035;
-    return poseDelta >= 0.018 && frameDelta >= 0.018;
+    return poseDelta >= 0.012 && frameDelta >= 0.012;
 }
 
 async function processFrame() {
-    if (!running || busy || video.readyState < 2 || count >= IMAGE_LIMIT || performance.now() < retryAfter) return;
-    busy = true;
+    const now = performance.now();
+    if (!running || processingFrame || video.readyState < 2 || count + reservedNames.size >= IMAGE_LIMIT || now < retryAfter) return;
+    if (now - lastDetectionAt < 80) return;
+    lastDetectionAt = now;
+    processingFrame = true;
     try {
-        const result = faceLandmarker.detectForVideo(video, performance.now());
+        const result = faceLandmarker.detectForVideo(video, now);
         const faces = result.faceLandmarks || [];
         if (faces.length === 0) {
-            faceStatus.textContent = "Face: Not detected";
-            if (performance.now() - faceMissingSpokenAt > 7000) {
-                speak("Your face is not visible. Please position your face in front of the camera.");
-                faceMissingSpokenAt = performance.now();
-            }
+            faceStatus.textContent = "Face Detection: Not detected";
             return;
         }
         if (faces.length > 1) {
             faceStatus.textContent = "Multiple faces detected";
-            if (performance.now() - lastQualityPromptAt > 6500) {
-                speak("Only one student should be visible in the camera.", true);
-                lastQualityPromptAt = performance.now();
-            }
             return;
         }
 
-        faceStatus.textContent = "Face: Detected";
+        faceStatus.textContent = "Face Detection: Detected";
         const metrics = getPoseMetrics(faces[0]);
-        if (!qualityChecks(metrics, video)) {
-            if (performance.now() - lastQualityPromptAt > 6000) {
-                speak(blurStatus.textContent.includes("Blurry")
-                    ? "Please stay steady. The image is not clear."
-                    : "Please move your face into the guide and check the lighting.");
-                lastQualityPromptAt = performance.now();
-            }
-            return;
+        observePose(metrics);
+        if (now - lastQualityCheckAt > 350) {
+            lastQualityCheckAt = now;
+            latestQualityGood = qualityChecks(metrics, video);
         }
-        if (neutralPitch === null) {
-            neutralPitchSamples.push(metrics.pitch);
-            setInstruction("Look straight at the camera to calibrate (" + neutralPitchSamples.length + "/15)");
-            if (neutralPitchSamples.length >= 15) {
-                neutralPitchSamples.sort((a, b) => a - b);
-                neutralPitch = neutralPitchSamples[Math.floor(neutralPitchSamples.length / 2)];
-                neutralPitchSamples = [];
-                stageIndex = stageForSavedImages(savedNames);
-                stagePrompt(stageIndex);
-            }
-            return;
-        }
-
-        if (stageIndex >= STAGES.length) return;
-        const stage = STAGES[stageIndex];
-        if (!stageTargetSatisfied(stage, metrics)) {
-            if (performance.now() - lastQualityPromptAt > 7000) {
-                stagePrompt(stageIndex, true);
-                lastQualityPromptAt = performance.now();
-            }
-            return;
-        }
-
+        if (!latestQualityGood) return;
         const fingerprint = frameFingerprint(video);
-        if (!shouldCapture(metrics, fingerprint, performance.now())) {
-            if (performance.now() - lastQualityPromptAt > 8000) {
-                stagePrompt(stageIndex, true);
-                lastQualityPromptAt = performance.now();
-            }
-            return;
+        if (shouldCapture(metrics, fingerprint, now) && reservedNames.size < MAX_PENDING_IMAGES) {
+            queueCurrentFrame(metrics, fingerprint);
         }
-        const canvas = document.createElement("canvas");
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-        const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.92));
-        if (!blob) throw new Error("Could not prepare this image. Please try again.");
-        const previousStageIndex = stageIndex;
-        await storeCapturedBlob(blob);
-        if (stageIndex === previousStageIndex) {
-            lastAcceptedMetrics = metrics;
-            lastAcceptedFingerprint = fingerprint;
-        }
-        lastCaptureAt = performance.now();
-        if (count < IMAGE_LIMIT) cameraMessage.textContent = "Saved image " + count + " of " + IMAGE_LIMIT + " to private storage.";
-    } catch (error) {
-        cameraMessage.textContent = error.message || "Image could not be saved. Retrying when a suitable frame appears.";
-        retryAfter = performance.now() + 1500;
-        try {
-            const status = await refreshCaptureStatus();
-            if (status.complete) {
-                running = false;
-                stopCameraTracks();
-                setInstruction("Congratulations! Your face registration has been completed successfully.", true, true);
-            }
-        } catch {}
-        if (error.message && error.message.includes("403")) {
-            running = false;
-            stopCameraTracks();
-        }
-        console.error("Face capture frame failed", error);
     } finally {
-        busy = false;
+        processingFrame = false;
     }
 }
 
@@ -524,19 +461,27 @@ async function startCamera() {
     }
     try {
         startButton.disabled = true;
-        cameraMessage.textContent = "Checking saved images and requesting camera permission...";
-        const status = await refreshCaptureStatus();
-        if (status.complete) {
-            setInstruction("Your registration and face data have already been completed successfully. You cannot register again.");
-            cameraMessage.textContent = "Face registration is already complete.";
-            return;
-        }
-        stream = await navigator.mediaDevices.getUserMedia({
-            video:{facingMode:{ideal:cameraFacing.value || "user"}, width:{ideal:1280}, height:{ideal:720}},
+        cameraMessage.textContent = "Starting camera and checking saved images...";
+        const statusPromise = refreshCaptureStatus();
+        const cameraPromise = navigator.mediaDevices.getUserMedia({
+            video:{facingMode:{ideal:cameraFacing.value || "user"}, width:{ideal:640}, height:{ideal:480}},
             audio:false
         });
-        video.srcObject = stream;
-        await video.play();
+        const [statusResult, cameraResult] = await Promise.allSettled([statusPromise, cameraPromise.then(async value => {
+            stream = value;
+            video.srcObject = value;
+            await video.play();
+        })]);
+        if (cameraResult.status === "rejected") throw cameraResult.reason;
+        if (statusResult.status === "rejected") throw statusResult.reason;
+        const status = statusResult.value;
+        if (status.complete) {
+            stopCameraTracks();
+            setInstruction("Your face registration is already completed.");
+            cameraMessage.textContent = "Face registration is already complete.";
+            startButton.disabled = true;
+            return;
+        }
         for (const track of stream.getVideoTracks()) {
             track.addEventListener("ended", () => {
                 if (running) {
@@ -546,19 +491,20 @@ async function startCamera() {
                 }
             }, {once:true});
         }
-        if (!faceLandmarker) await loadFaceModel();
+        await ensureFaceModel();
         running = true;
-        busy = false;
-        neutralPitch = null;
-        neutralPitchSamples = [];
+        processingFrame = false;
+        capturePreparing = false;
         lastAcceptedMetrics = null;
         lastAcceptedFingerprint = null;
+        lastCaptureAt = 0;
+        latestQualityGood = false;
         startButton.disabled = true;
         stopButton.disabled = false;
         cameraFacing.disabled = true;
-        cameraMessage.textContent = "Camera active. Keep one face inside the guide.";
-        stageIndex = stageForSavedImages(savedNames);
-        stagePrompt(stageIndex);
+        cameraMessage.textContent = "Camera active. Keep one face in view and move naturally.";
+        setInstruction("Move your face naturally: look ahead, turn left and right, look up and down, then move closer and farther.", true);
+        setProgress();
         detectLoop();
     } catch (error) {
         running = false;
@@ -583,9 +529,9 @@ function initialize() {
         return;
     }
     studentSession.textContent = "Student: " + (captureOwner.name || "Registered student") + " — USN: " + registeredUSN;
+    void ensureFaceModel().catch(error => console.warn("Face model preload failed; it will retry when the camera starts.", error));
     count = 0;
     savedNames = new Set();
-    stageIndex = 0;
     setProgress();
     refreshCaptureStatus().then(status => {
         if (status.complete) {
@@ -606,7 +552,7 @@ function initialize() {
 
 voiceGuidance.addEventListener("change", () => {
     if (!voiceGuidance.checked) cancelVoice();
-    else if (running) stagePrompt(stageIndex, true);
+    else if (running) speak("Move your face naturally in different directions while the camera captures clear images.");
 });
 startButton.addEventListener("click", startCamera);
 stopButton.addEventListener("click", () => {
@@ -616,7 +562,7 @@ stopButton.addEventListener("click", () => {
     cameraMessage.textContent = "Camera stopped. Saved images are safe; start again to resume.";
 });
 cameraFacing.addEventListener("change", async () => {
-    if (!running || busy) return;
+    if (!running || processingFrame || uploadWorkerRunning) return;
     running = false;
     stopCameraTracks();
     await startCamera();

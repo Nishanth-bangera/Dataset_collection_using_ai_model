@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Face Dataset Collection</title>
+    <title>AI Face Registration</title>
     <link rel="stylesheet" href="face_capture.css">
 </head>
 
@@ -12,7 +12,7 @@
     <div class="container">
 
         <h1>AI Attendance System</h1>
-        <h2>Face Dataset Collection</h2>
+        <h2>Face Registration</h2>
         <p id="studentSession" class="student-session"></p>
 
         <div class="camera-box">
@@ -32,14 +32,14 @@
                 Click Start Camera
             </h3>
 
-            <p id="faceStatus" aria-live="polite">Face: Not detected</p>
+            <p id="faceStatus" aria-live="polite">Face Detection: Not detected</p>
 
             <p id="lightStatus">Lighting: Not checked</p>
 
             <p id="blurStatus">Image clarity: Not checked</p>
 
             <div class="capture-summary" aria-live="polite">
-                <p id="stageProgress">Stage 1 of 6</p>
+                <p id="stageProgress">Current Activity: Ready to capture</p>
                 <p id="captureCount">Images captured: 0/45</p>
                 <p id="remainingCount">Images remaining: 45</p>
             </div>
@@ -62,7 +62,7 @@
 
         <label class="voice-setting">
             <input id="voiceGuidance" type="checkbox" checked>
-            Speak capture instructions
+            Speak initial capture guidance
         </label>
 
         <label class="camera-setting" for="cameraFacing">Camera
@@ -85,12 +85,12 @@
         </div>
 
         <p class="note">
-            Images are checked for face position and clarity, then saved privately as they are captured. Your progress resumes if you return later.
+            Clear, varied frames are selected automatically while you move naturally. Images are saved privately, and your progress resumes if you return later.
         </p>
 
     </div>
 
-    <script type="module" src="face_capture.js?v=c928461"></script>
+    <script type="module" src="face_capture.js?v=continuous-capture-1"></script>
 
 </body>
 </html>

@@ -41,3 +41,8 @@ desktop.ini
 *.log
 tmp/
 temp/
+
+# Nested development repository and private collected records
+/AI-based-attedence-integrity-system-using-edge-method/
+/Dataset/
+/dataset/
