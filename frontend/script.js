@@ -59,7 +59,7 @@ form.addEventListener("submit", async function(event) {
             ? `Your registration details are already available, but your face registration is incomplete. Please continue your face capture. Saved images: ${result.image_count}/45. Opening face capture...`
             : "Registration successful. Opening face capture...";
         message.style.color = "green";
-        window.setTimeout(() => window.location.assign("face_capture.html"), 900);
+        window.location.assign("face_capture.html");
 
     } catch (error) {
         message.textContent = error.message;

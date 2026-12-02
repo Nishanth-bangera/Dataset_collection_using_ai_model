@@ -355,7 +355,21 @@ def register_student(student: Student):
             detail="Registration is saved. Please submit the same details again to retry its details file",
         ) from error
 
-    return _student_result({"name": name, "usn": usn, "email": email, "mobile": mobile}, existing=False)
+    # A newly inserted student cannot yet have verified captures. Avoid the
+    # Storage listing and progress update here; those remote round trips were
+    # delaying the transition to the camera page. The capture page will fetch
+    # the authoritative status when it opens.
+    return {
+        "student": usn,
+        "name": name,
+        "email": email,
+        "mobile": mobile,
+        "existing_student": False,
+        "dataset_completed": False,
+        "image_count": 0,
+        "registration_status": "PENDING",
+        "missing_images": sorted(EXPECTED_FILENAMES),
+    }
 
 
 @app.post("/upload-dataset/{usn}")
