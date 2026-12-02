@@ -23,8 +23,33 @@ The API and static site share a Vercel origin, so production requests use
 relative paths. For local development, run `run_backend.ps1` and open
 `http://127.0.0.1:8000/`.
 
-The Vercel upload step stores five pose images (front, left, right, up, down) and marks face processing as
-pending. Embedding generation, duplicate-face review, and attendance need a
-separate processing stage and are not enabled by this lightweight deployment.
-If this project already has the Supabase tables, rerun `backend/schema.sql` in
-the Supabase SQL Editor once to add the `processing_status` column.
+The browser guides six capture stages (front 5, left 8, right 8, up 8, down 8,
+closer/back 8). It checks face size, lighting, blur, pose changes, and frame
+similarity, then uploads each accepted JPEG directly to private Supabase Storage.
+The API validates the stored JPEG and updates the student's `PENDING`,
+`IN_PROGRESS`, or `COMPLETED` count from the saved objects, so another visit can
+resume from cloud progress. The private storage bucket permits the JPEG, JSON,
+ZIP, and binary objects used by registration and the existing embedding pipeline;
+each face JPEG is separately validated by the API and limited to 5 MB.
+
+The lightweight Vercel deployment does not generate InsightFace embeddings;
+that processing stage must create `embeddings.npy` before a student is available
+to the separate recognition backend. The recognition and attendance routes in
+the lightweight Vercel API remain disabled.
+
+If this project already has Supabase tables, run `backend/schema.sql` in the
+Supabase SQL Editor to add the capture-state columns and private-storage limits.
+
+## Run locally on Windows
+
+From PowerShell in the project directory:
+
+```powershell
+.\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+.\run_backend.ps1
+```
+
+Then open `http://127.0.0.1:8000/`. Browser camera access requires localhost or
+HTTPS. Configure `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, and `SUPABASE_ANON_KEY`
+in the local environment before launching the server.

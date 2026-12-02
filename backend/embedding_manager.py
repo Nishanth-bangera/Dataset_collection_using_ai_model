@@ -22,10 +22,22 @@ _cached_usns: frozenset | None = None
 
 
 def _list_student_usns() -> frozenset:
-    """Return USNs with completed face-dataset uploads."""
+    """Return completed datasets that have server-generated embeddings."""
     db = get_supabase()
-    response = db.table("face_datasets").select("usn").execute()
-    return frozenset(row["usn"] for row in (response.data or []) if row.get("usn"))
+    response = db.table("face_datasets").select("usn,processing_status").execute()
+    ready = set()
+    storage = db.storage.from_(STORAGE_BUCKET)
+    for row in response.data or []:
+        usn = row.get("usn")
+        if not usn or row.get("processing_status") == "in_progress":
+            continue
+        try:
+            files = storage.list(usn) or []
+        except Exception as error:
+            raise ValueError(f"Could not inspect the completed dataset for {usn}") from error
+        if any(file.get("name") == "embeddings.npy" for file in files):
+            ready.add(usn)
+    return frozenset(ready)
 
 
 def _download_embedding(usn: str) -> np.ndarray:

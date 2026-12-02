@@ -5,7 +5,7 @@ Storage layout in the 'face-datasets' Supabase Storage bucket:
     <USN>/
         student_details.json
         images/
-            front.jpg, left.jpg, right.jpg, up.jpg, down.jpg (5 pose images)
+            image_001.jpg through image_045.jpg (45 guided pose images)
         embeddings.npy
         <USN>.zip
 """
@@ -15,6 +15,7 @@ import json
 import re
 import zipfile
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
@@ -211,11 +212,11 @@ async def upload_dataset(usn: str, files: list[UploadFile] = File(...)):
     except Exception as error:
         raise HTTPException(status_code=503, detail="Supabase Storage is unavailable") from error
 
-    # Exactly one image for each required pose.
-    expected_names = {f"{pose}.jpg" for pose in ("front", "left", "right", "up", "down")}
+    # Require the complete numbered 45-image capture set.
+    expected_names = {f"image_{index:03d}.jpg" for index in range(1, 46)}
     received_names = [upload.filename for upload in files]
-    if len(files) != 5 or len(set(received_names)) != 5 or set(received_names) != expected_names:
-        raise HTTPException(status_code=400, detail="Exactly one image for each of the five poses is required")
+    if len(files) != 45 or len(set(received_names)) != 45 or set(received_names) != expected_names:
+        raise HTTPException(status_code=400, detail="Exactly 45 numbered face images are required")
 
     # Read + validate every image before doing any permanent work
     validated_files: list[tuple[str, bytes]] = []
@@ -245,7 +246,7 @@ async def upload_dataset(usn: str, files: list[UploadFile] = File(...)):
                     raise HTTPException(status_code=400, detail=str(error)) from error
 
             embeddings_array = np.asarray(all_embeddings, dtype=np.float32)
-            if embeddings_array.shape[0] != 5:
+            if embeddings_array.shape[0] != 45:
                 raise HTTPException(
                     status_code=400,
                     detail="Could not generate a face embedding for every image",
@@ -312,11 +313,18 @@ async def upload_dataset(usn: str, files: list[UploadFile] = File(...)):
         uploaded_paths.append(zip_path)
 
         # 4. Log to face_datasets table
-        get_supabase().table("face_datasets").insert({
+        db = get_supabase()
+        db.table("face_datasets").insert({
             "usn":         usn,
-            "image_count": 5,
+            "image_count": 45,
             "zip_path":    f"{usn}/{usn}.zip",
         }).execute()
+        db.table("students").update({
+            "registration_status": "COMPLETED",
+            "face_capture_count": 45,
+            "face_registration_completed_at": datetime.now(timezone.utc).isoformat(),
+            "face_dataset_path": f"{usn}/images/",
+        }).eq("usn", usn).execute()
 
     except Exception as error:
         try:
@@ -331,7 +339,7 @@ async def upload_dataset(usn: str, files: list[UploadFile] = File(...)):
     return {
         "message":     "Dataset uploaded successfully",
         "usn":         usn,
-        "image_count": 5,
+        "image_count": 45,
         "zip_file":    f"{STORAGE_BUCKET}/{usn}/{usn}.zip",
     }
 

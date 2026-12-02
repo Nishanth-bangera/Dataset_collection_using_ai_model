@@ -38,14 +38,15 @@ form.addEventListener("submit", async function(event) {
         }
 
         if (result.dataset_completed) {
-            message.textContent = `Your face data has already been captured and sent to Supabase.\nName: ${result.name}\nUSN: ${result.student}\nEmail: ${result.email}\nMobile: ${result.mobile}`;
+            message.textContent = "Your registration and face data have already been completed successfully. You cannot register again.";
             message.style.color = "green";
             return;
         }
 
         localStorage.setItem("registeredUSN", result.student);
+        sessionStorage.setItem("faceCaptureOwner", JSON.stringify({ name: studentData.name, email: studentData.email, mobile: studentData.mobile }));
         message.textContent = result.existing_student
-            ? "Your registration is already saved. Face capture is incomplete, so you can continue now. Opening face capture..."
+            ? `Your registration details are already available, but your face registration is incomplete. Please continue your face capture. Saved images: ${result.image_count}/45. Opening face capture...`
             : "Registration successful. Opening face capture...";
         message.style.color = "green";
         window.setTimeout(() => window.location.assign("face_capture.html"), 900);

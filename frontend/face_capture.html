@@ -18,6 +18,7 @@
         <div class="camera-box">
 
             <video id="video" autoplay playsinline muted></video>
+            <div class="face-guide" aria-hidden="true"></div>
 
             <div class="camera-message" id="cameraMessage">
                 Camera is not started
@@ -31,18 +32,25 @@
                 Click Start Camera
             </h3>
 
-            <p id="faceStatus">Face: Not detected</p>
+            <p id="faceStatus" aria-live="polite">Face: Not detected</p>
 
             <p id="lightStatus">Lighting: Not checked</p>
 
             <p id="blurStatus">Image clarity: Not checked</p>
 
-            <div class="pose-status-list" aria-label="Pose capture status">
-                <button type="button" class="pose-status" data-pose="FRONT">FRONT</button>
-                <button type="button" class="pose-status" data-pose="RIGHT">RIGHT</button>
-                <button type="button" class="pose-status" data-pose="UP">UP</button>
-                <button type="button" class="pose-status" data-pose="LEFT">LEFT</button>
-                <button type="button" class="pose-status" data-pose="DOWN">DOWN</button>
+            <div class="capture-summary" aria-live="polite">
+                <p id="stageProgress">Stage 1 of 6</p>
+                <p id="captureCount">Images captured: 0/45</p>
+                <p id="remainingCount">Images remaining: 45</p>
+            </div>
+
+            <div class="pose-status-list" aria-label="Capture stage status">
+                <span class="pose-status" data-stage="FRONT">LOOK STRAIGHT</span>
+                <span class="pose-status" data-stage="LEFT">LEFT</span>
+                <span class="pose-status" data-stage="RIGHT">RIGHT</span>
+                <span class="pose-status" data-stage="UP">UP</span>
+                <span class="pose-status" data-stage="DOWN">DOWN</span>
+                <span class="pose-status" data-stage="DEPTH">CLOSER / BACK</span>
             </div>
 
             <div class="progress-track" role="progressbar" aria-label="Capture instructions" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -74,16 +82,10 @@
                 Stop Camera
             </button>
 
-            <button id="restartCapture" type="button">
-                Restart capture
-            </button>
-
         </div>
 
-        <button id="submitDataset" class="submit-button" disabled>Upload Database</button>
-
         <p class="note">
-            Capture one clear image for each pose. Select a completed pose to retake its image.
+            Images are checked for face position and clarity, then saved privately as they are captured. Your progress resumes if you return later.
         </p>
 
     </div>

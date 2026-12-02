@@ -7,7 +7,8 @@ dependencies = [
     "uvicorn",
     "supabase",
     "python-dotenv",
-    "email-validator"
+    "email-validator",
+    "Pillow>=10.0"
 ]
 
 [tool.vercel]

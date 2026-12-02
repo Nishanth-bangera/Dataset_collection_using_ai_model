@@ -3,3 +3,4 @@ uvicorn
 supabase
 python-dotenv
 email-validator
+Pillow>=10.0

@@ -1,786 +1,638 @@
-﻿import {
-    FaceLandmarker,
-    FilesetResolver
-} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+﻿import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
 const video = document.getElementById("video");
-
 const startButton = document.getElementById("startCamera");
 const stopButton = document.getElementById("stopCamera");
-const restartButton = document.getElementById("restartCapture");
-
 const instruction = document.getElementById("instruction");
 const faceStatus = document.getElementById("faceStatus");
 const lightStatus = document.getElementById("lightStatus");
 const blurStatus = document.getElementById("blurStatus");
 const cameraMessage = document.getElementById("cameraMessage");
-const poseInstruction = instruction;
 const progressFill = document.getElementById("progressFill");
 const progressText = document.getElementById("progressText");
 const progressTrack = document.querySelector('[role="progressbar"]');
-const submitDataset = document.getElementById("submitDataset");
 const voiceGuidance = document.getElementById("voiceGuidance");
 const cameraFacing = document.getElementById("cameraFacing");
 const studentSession = document.getElementById("studentSession");
+const stageProgress = document.getElementById("stageProgress");
+const captureCountText = document.getElementById("captureCount");
+const remainingCountText = document.getElementById("remainingCount");
 const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
-const API_BASE_URL = window.location.port === "5500"
-    ? "http://127.0.0.1:8000"
-    : "";
-
-const poseSteps = ["FRONT", "RIGHT", "UP", "LEFT", "DOWN"];
-const capturedImages = [];
-const captureCanvas = document.createElement("canvas");
-const captureContext = captureCanvas.getContext("2d");
+const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
+const IMAGE_LIMIT = 45;
+const STAGES = [
+    {key:"FRONT", count:5, instruction:"Please look straight at the camera.", hint:"Look straight", confirmation:"Good! Your straight-on images have been captured."},
+    {key:"LEFT", count:8, instruction:"Slowly turn your head towards the left.", hint:"Slowly move your face towards the left", confirmation:"Good! Your left angle images have been captured."},
+    {key:"RIGHT", count:8, instruction:"Now slowly turn your head towards the right.", hint:"Slowly move your face towards the right", confirmation:"Good! Your right angle images have been captured."},
+    {key:"UP", count:8, instruction:"Slowly move your head upwards.", hint:"Slowly move your face up", confirmation:"Good! Your upward angle images have been captured."},
+    {key:"DOWN", count:8, instruction:"Now slowly move your head downwards.", hint:"Slowly move your face down", confirmation:"Good! Your downward angle images have been captured."},
+    {key:"DEPTH", count:8, instruction:"Move slightly closer to the camera and then move back.", hint:"Move slightly closer, then move back", confirmation:"Good! Your closer and farther images have been captured."}
+];
+const STAGE_LIMITS = STAGES.reduce((sum, stage) => sum + stage.count, 0);
 
 let stream = null;
 let faceLandmarker = null;
 let running = false;
+let busy = false;
+let count = 0;
+let stageIndex = 0;
+let savedNames = new Set();
 let neutralPitch = null;
 let neutralPitchSamples = [];
-let currentStep = 0;
-let stableFrames = 0;
-let isCapturing = false;
-let isUploading = false;
-let datasetAlreadyComplete = false;
-let captureRevision = 0;
-let faceMissingSince = null;
-let stepStartedAt = performance.now();
 let browserSupabasePromise = null;
-let cameraStartPromise = null;
-let detectionFrame = null;
-let lastSpokenStep = null;
-let captureRestorePromise = Promise.resolve();
-const captureDbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open("face-capture", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("sessions");
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-});
+let lastSpokenText = "";
+let lastSpokenAt = 0;
+let voiceQueue = [];
+let voiceActive = false;
+let lastAcceptedMetrics = null;
+let lastAcceptedFingerprint = null;
+let lastCaptureAt = 0;
+let depthBaseline = null;
+let retryAfter = 0;
+let faceMissingSpokenAt = 0;
+let lastQualityPromptAt = 0;
 
-function saveCapturedImages() {
-    return captureDbPromise.then(db => new Promise((resolve, reject) => {
-        const tx = db.transaction("sessions", "readwrite");
-        tx.objectStore("sessions").put({images: capturedImages}, registeredUSN);
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-    }));
+let captureOwner = null;
+try {
+    captureOwner = JSON.parse(sessionStorage.getItem("faceCaptureOwner") || "null");
+} catch {
+    captureOwner = null;
 }
 
-async function restoreCapturedImages() {
-    if (!registeredUSN) return;
-    try {
-        const db = await captureDbPromise;
-        const savedState = await new Promise((resolve, reject) => {
-            const request = db.transaction("sessions").objectStore("sessions").get(registeredUSN);
-            request.onsuccess = () => resolve(request.result || []);
-            request.onerror = () => reject(request.error);
-        });
-        const saved = Array.isArray(savedState) ? savedState : (savedState.images || []);
-        for (const image of saved) capturedImages.push(image instanceof File ? image : new File([image.blob], image.name, {type:"image/jpeg"}));
-        currentStep = Math.min(capturedImages.length, poseSteps.length);
-        renderProgress();
-        updatePoseIndicators();
-    } catch (error) {
-        console.warn("Could not restore saved captures", error);
-    }
-}
-
-function renderProgress() {
-    const count = Math.min(capturedImages.length, 5);
-    const progress = Math.round(count / 5 * 100);
-    progressFill.style.width = `${progress}%`;
-    progressText.textContent = `${count}/5 images`;
-    progressTrack.setAttribute("aria-valuenow", String(progress));
-    submitDataset.disabled = count !== 5 || currentStep !== poseSteps.length;
-}
-
-if (registeredUSN) {
-    studentSession.textContent = `Registered student: ${registeredUSN}`;
-} else {
-    studentSession.textContent = "Register a student first to begin face capture.";
-    startButton.disabled = true;
-}
-
-function resetCaptureProgress() {
-    captureRevision++;
-    currentStep = 0;
-    stableFrames = 0;
-    capturedImages.length = 0;
-    isCapturing = false;
-    neutralPitch = null;
-    neutralPitchSamples = [];
-    stepStartedAt = performance.now();
-    instruction.classList.remove("is-hint");
-    progressFill.style.width = "0%";
-    progressText.textContent = "0% Completed";
-    progressTrack.setAttribute("aria-valuenow", "0");
-    submitDataset.disabled = true;
-    saveCapturedImages().catch(error => console.warn("Could not clear saved captures", error));
-    renderProgress();
-    updatePoseIndicators();
-}
-
-function updatePoseIndicators(activePose = null, detected = false) {
-    const stepIndexes = Object.fromEntries(poseSteps.map((pose, index) => [pose, index]));
-
-    document.querySelectorAll(".pose-status").forEach((indicator) => {
-        const pose = indicator.dataset.pose;
-        const poseIndex = stepIndexes[pose];
-        indicator.classList.remove("is-active", "is-detected", "is-complete");
-
-        if (poseIndex < currentStep) {
-            indicator.classList.add("is-complete");
-            indicator.textContent = `${pose} ✓`;
-        } else if (pose === activePose && detected) {
-            indicator.classList.add("is-detected");
-            indicator.textContent = `${pose} DETECTED`;
-        } else if (pose === activePose) {
-            indicator.classList.add("is-active");
-            indicator.textContent = `${pose} — MOVE NOW`;
-        } else {
-            indicator.textContent = pose;
+function stageForSavedImages(names) {
+    let firstMissing = IMAGE_LIMIT + 1;
+    for (let number = 1; number <= IMAGE_LIMIT; number++) {
+        if (!names.has("image_" + String(number).padStart(3, "0") + ".jpg")) {
+            firstMissing = number;
+            break;
         }
+    }
+    if (firstMissing > IMAGE_LIMIT) return STAGES.length;
+    let firstInStage = 1;
+    for (let index = 0; index < STAGES.length; index++) {
+        firstInStage += STAGES[index].count;
+        if (firstMissing < firstInStage) return index;
+    }
+    return STAGES.length;
+}
+
+function stageCount() {
+    if (stageIndex >= STAGES.length) return 0;
+    let start = 1;
+    for (let index = 0; index < stageIndex; index++) start += STAGES[index].count;
+    const end = start + STAGES[stageIndex].count;
+    let stageSaved = 0;
+    for (let number = start; number < end; number++) {
+        if (savedNames.has("image_" + String(number).padStart(3, "0") + ".jpg")) stageSaved++;
+    }
+    return stageSaved;
+}
+
+function setProgress() {
+    const safeCount = Math.min(count, IMAGE_LIMIT);
+    const percent = Math.round(safeCount / IMAGE_LIMIT * 100);
+    progressFill.style.width = percent + "%";
+    progressText.textContent = percent + "% Completed";
+    progressTrack.setAttribute("aria-valuenow", String(percent));
+    captureCountText.textContent = "Images captured: " + safeCount + "/" + IMAGE_LIMIT;
+    remainingCountText.textContent = "Images remaining: " + (IMAGE_LIMIT - safeCount);
+    stageProgress.textContent = safeCount >= IMAGE_LIMIT
+        ? "All 6 capture stages complete"
+        : "Stage " + (stageIndex + 1) + " of 6 — " + STAGES[stageIndex].key + " (" + stageCount() + "/" + STAGES[stageIndex].count + ")";
+    document.querySelectorAll(".pose-status[data-stage]").forEach(item => {
+        const index = STAGES.findIndex(stage => stage.key === item.dataset.stage);
+        item.classList.toggle("is-complete", index >= 0 && index < stageIndex);
+        item.classList.toggle("is-active", index === stageIndex && safeCount < IMAGE_LIMIT);
     });
 }
 
-async function capturePoseImage(position) {
-    if (isCapturing) return;
-    isCapturing = true;
-    const revision = captureRevision;
-
-    try {
-        poseInstruction.textContent = `Capturing ${position.toLowerCase()}...`;
-        captureCanvas.width = video.videoWidth;
-        captureCanvas.height = video.videoHeight;
-
-        if (!captureCanvas.width || !captureCanvas.height) {
-            throw new Error("Camera image is not ready. Please try the pose again.");
-        }
-
-        if (revision !== captureRevision) throw new Error("Capture was reset. Try again.");
-        captureContext.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-        if (!checkLighting(captureCanvas) || !checkBlur(captureCanvas)) throw new Error("Improve lighting or image clarity and try again.");
-        const snapshotFaces = faceLandmarker.detectForVideo(captureCanvas, performance.now()).faceLandmarks;
-        if (snapshotFaces.length !== 1 || detectHeadPosition(snapshotFaces[0]) !== position) {
-            throw new Error(`Hold the ${position.toLowerCase()} pose and try again.`);
-        }
-        const blob = await new Promise(resolve => captureCanvas.toBlob(resolve, "image/jpeg", 0.92));
-        if (!blob) throw new Error("Could not save this image. Please try again.");
-        if (revision !== captureRevision) throw new Error("Capture was reset. Start the sequence again.");
-        capturedImages.push(new File([blob], `${position.toLowerCase()}.jpg`, {type:"image/jpeg"}));
-        await saveCapturedImages();
-        renderProgress();
-        // Load the browser-safe Supabase client while the student completes the remaining poses.
-        void getBrowserSupabaseClient().catch(() => {});
-    } finally {
-        isCapturing = false;
-    }
+function cancelVoice() {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    voiceQueue = [];
+    voiceActive = false;
+    lastSpokenText = "";
 }
 
-async function submitStudentDataset() {
-    if (isUploading) return;
-    if (!registeredUSN) {
-        poseInstruction.textContent = "Register a student before uploading a dataset.";
-        return;
+function speak(text, force = false) {
+    if (!voiceGuidance.checked || !("speechSynthesis" in window) || !text) return;
+    if (!force && text === lastSpokenText && Date.now() - lastSpokenAt < 8000) return;
+    if (force) {
+        speechSynthesis.cancel();
+        voiceQueue = [];
+        voiceActive = false;
     }
-    if (capturedImages.length !== 5 || currentStep !== poseSteps.length) {
-        poseInstruction.textContent = "Complete all five poses first.";
-        return;
-    }
+    if (!force && (voiceQueue.includes(text) || (voiceActive && text === lastSpokenText))) return;
+    voiceQueue.push(text);
+    playNextVoice();
+}
 
-    isUploading = true;
-    submitDataset.disabled = true;
-    submitDataset.textContent = "Uploading…";
-    restartButton.disabled = true;
-    poseInstruction.textContent = "Uploading student data and face images...";
+function playNextVoice() {
+    if (!voiceGuidance.checked || voiceActive || !voiceQueue.length) return;
+    const text = voiceQueue.shift();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 0.92;
+    lastSpokenText = text;
+    lastSpokenAt = Date.now();
+    voiceActive = true;
+    utterance.onend = utterance.onerror = () => {
+        voiceActive = false;
+        playNextVoice();
+    };
+    speechSynthesis.speak(utterance);
+}
 
-    try {
-        const sessionResponse = await fetch(
-            `${API_BASE_URL}/upload-dataset/${encodeURIComponent(registeredUSN)}`,
-            {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ filenames: capturedImages.map((file) => file.name) })
-            }
-        );
-        const uploadSession = await sessionResponse.json();
-        if (!sessionResponse.ok) {
-            throw new Error(uploadSession.detail || "Could not prepare secure image uploads.");
-        }
+function setInstruction(text, speakText = false, forceVoice = false) {
+    instruction.textContent = text;
+    if (speakText) speak(text, forceVoice);
+}
 
-        if (uploadSession.already_complete) {
-            datasetAlreadyComplete = true;
-            stopCamera(false);
-            poseInstruction.textContent = "Your face data has already been captured and sent to Supabase.";
-            submitDataset.disabled = true;
-            submitDataset.textContent = "Already uploaded";
-            restartButton.disabled = true;
-            return;
-        }
+function stagePrompt(index, repeat = false) {
+    if (index >= STAGES.length) return;
+    const stage = STAGES[index];
+    const prompt = stage.key === "FRONT"
+        ? "Please look straight at the camera. Blink naturally and make a small smile."
+        : stage.instruction;
+    setInstruction(repeat ? "Please follow the instruction and move slowly. " + prompt : prompt, true, repeat);
+}
 
-        const supabase = await getBrowserSupabaseClient();
-        const filesByName = new Map(capturedImages.map((file) => [file.name, file]));
+function showError(error) {
+    const message = error && error.message ? error.message : "Something went wrong.";
+    cameraMessage.textContent = message;
+    setInstruction(message);
+}
 
-        let completedUploads = uploadSession.existing_images.length;
-        const uploadResults = await Promise.allSettled(uploadSession.uploads.map(async upload => {
-            const file = filesByName.get(upload.filename);
-            if (!file) throw new Error(`Missing captured image: ${upload.filename}`);
-            const { error } = await supabase.storage
-                .from(uploadSession.bucket)
-                .uploadToSignedUrl(upload.path, upload.token, file, {
-                    contentType: file.type || "image/jpeg",
-                    upsert: true
-                });
-            if (error) throw new Error(`Could not upload ${upload.filename}: ${error.message}`);
-        }).map(promise => promise.finally(() => {
-            completedUploads++;
-            poseInstruction.textContent = `Uploading face images… ${Math.round(completedUploads / 5 * 100)}% (${completedUploads}/5)`;
-        })));
-        const failedUpload = uploadResults.find(result => result.status === "rejected");
-        if (failedUpload) throw failedUpload.reason;
+async function apiJson(path, options = {}) {
+    const response = await fetch(API_BASE_URL + path, options);
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.detail || "Request failed (" + response.status + ").");
+    return body;
+}
 
-        poseInstruction.textContent = "Confirming all images were saved...";
-        const completeResponse = await fetch(
-            `${API_BASE_URL}/upload-dataset/${encodeURIComponent(registeredUSN)}/complete`,
-            { method: "POST" }
-        );
-        const result = await completeResponse.json();
-        if (!completeResponse.ok) {
-            throw new Error(result.detail || "Dataset upload could not be confirmed.");
-        }
-
-        stopCamera(false);
-        datasetAlreadyComplete = true;
-        poseInstruction.textContent = "Student registration and all 5 face images uploaded successfully!";
-        cameraMessage.textContent = `${result.image_count} images saved for ${result.usn}.`;
-        submitDataset.disabled = true;
-        const db = await captureDbPromise;
-        await new Promise(resolve => {
-            const tx = db.transaction("sessions", "readwrite");
-            tx.objectStore("sessions").delete(registeredUSN);
-            tx.oncomplete = resolve;
-        });
-    } catch (error) {
-        console.error("Student dataset upload failed", error);
-        poseInstruction.textContent = `Upload failed. Please try again. ${error.message || ""}`;
-        submitDataset.disabled = false;
-    } finally {
-        isUploading = false;
-        restartButton.disabled = datasetAlreadyComplete;
-        submitDataset.textContent = datasetAlreadyComplete ? "Already uploaded" : "Upload Database";
-    }
+async function refreshCaptureStatus() {
+    const status = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/status", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile})
+    });
+    savedNames = new Set(status.captured_images || []);
+    count = Math.min(savedNames.size, IMAGE_LIMIT);
+    stageIndex = stageForSavedImages(savedNames);
+    lastAcceptedMetrics = null;
+    lastAcceptedFingerprint = null;
+    setProgress();
+    return status;
 }
 
 async function getBrowserSupabaseClient() {
     if (!browserSupabasePromise) {
         browserSupabasePromise = (async () => {
-            const response = await fetch(`${API_BASE_URL}/public-config`);
-            const config = await response.json();
-            if (!response.ok) {
-                throw new Error(config.detail || "Supabase browser configuration is unavailable.");
-            }
-
-            const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2");
+            const config = await apiJson("/public-config");
+            const {createClient} = await import("https://esm.sh/@supabase/supabase-js@2");
             return createClient(config.supabase_url, config.supabase_publishable_key);
         })();
     }
-
     return browserSupabasePromise;
 }
 
-function speakInstruction(step) {
-    if (!voiceGuidance.checked || !("speechSynthesis" in window)) return;
-
-    const phrases = { RIGHT: "Move right", LEFT: "Move left", UP: "Look up", DOWN: "Look down", FRONT: "Look straight" };
-    const phrase = phrases[step];
-    if (!phrase) return;
-
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(new SpeechSynthesisUtterance(phrase));
+async function storeCapturedBlob(blob) {
+    let nextNumber = 1;
+    while (nextNumber <= IMAGE_LIMIT && savedNames.has("image_" + String(nextNumber).padStart(3, "0") + ".jpg")) nextNumber++;
+    const filename = "image_" + String(nextNumber).padStart(3, "0") + ".jpg";
+    const credentials = {email:captureOwner.email, mobile:captureOwner.mobile, filename:filename};
+    const signed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/upload-url", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(credentials)
+    });
+    const supabase = await getBrowserSupabaseClient();
+    const file = new File([blob], filename, {type:"image/jpeg"});
+    const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
+        signed.path, signed.token, file, {contentType:"image/jpeg", upsert:false}
+    );
+    if (error) throw new Error("Image upload failed: " + error.message);
+    await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/confirm", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(credentials)
+    });
+    savedNames.add(filename);
+    count = savedNames.size;
+    const previousStage = stageIndex;
+    stageIndex = stageForSavedImages(savedNames);
+    lastAcceptedMetrics = null;
+    lastAcceptedFingerprint = null;
+    lastCaptureAt = performance.now();
+    setProgress();
+    if (stageIndex > previousStage && stageIndex < STAGES.length) {
+        speak(STAGES[previousStage].confirmation, true);
+        window.setTimeout(() => { if (running) stagePrompt(stageIndex); }, 900);
+    } else if (count === IMAGE_LIMIT) {
+        running = false;
+        stopCameraTracks();
+        setInstruction("Congratulations! Your face registration has been completed successfully.", true, true);
+        cameraMessage.textContent = "All 45 images have been confirmed in private storage.";
+        startButton.disabled = true;
+        stopButton.disabled = true;
+    } else {
+        setInstruction("Captured " + stageCount() + "/" + STAGES[stageIndex].count + " for this angle. " + STAGES[stageIndex].instruction);
+    }
 }
 
 async function loadFaceModel() {
-
     instruction.textContent = "Loading face detection model...";
-
     const vision = await FilesetResolver.forVisionTasks(
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
     );
-
-    faceLandmarker = await FaceLandmarker.createFromOptions(
-        vision,
-        {
-            baseOptions: {
-                modelAssetPath:
-                    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-                delegate: "CPU"
-            },
-
-            runningMode: "VIDEO",
-            numFaces: 2
-        }
-    );
+    faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: {
+            modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            delegate:"CPU"
+        },
+        runningMode:"VIDEO",
+        numFaces:2,
+        minFaceDetectionConfidence:0.65,
+        minFacePresenceConfidence:0.65,
+        minTrackingConfidence:0.65
+    });
 }
 
-async function startCamera() {
-    if (cameraStartPromise) return cameraStartPromise;
-    if (stream?.getTracks().some(track => track.readyState === "live")) return;
-    cameraStartPromise = (async () => {
-        await captureRestorePromise;
-        startButton.disabled = true;
-        cameraMessage.textContent = "Starting camera and face detection…";
-        instruction.textContent = "Loading face detection…";
-        let acquiredStream;
-        try {
-            const cameraPromise = navigator.mediaDevices.getUserMedia({
-                video: { facingMode: { ideal: cameraFacing.value || "user" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
-            }).then(cameraStream => { acquiredStream = cameraStream; return cameraStream; });
-            const previewPromise = cameraPromise.then(async cameraStream => {
-                stream = cameraStream;
-                for (const track of cameraStream.getTracks()) {
-                    track.addEventListener("ended", () => {
-                        if (stream !== cameraStream || !running) return;
-                        running = false;
-                        if (detectionFrame !== null) cancelAnimationFrame(detectionFrame);
-                        detectionFrame = null;
-                        stream = null;
-                        video.srcObject = null;
-                        startButton.disabled = false;
-                        stopButton.disabled = true;
-                        cameraMessage.textContent = "Camera interrupted. Progress saved. Start the camera to continue.";
-                    }, {once:true});
-                }
-                video.srcObject = cameraStream;
-                await video.play();
-                running = true;
-                neutralPitch = null;
-                neutralPitchSamples = [];
-                startButton.disabled = true;
-                stopButton.disabled = false;
-                cameraMessage.textContent = "Camera is active; starting face detection…";
-                return cameraStream;
-            });
-            const modelPromise = faceLandmarker ? Promise.resolve() : loadFaceModel();
-            // Avoid an unhandled rejection if camera permission fails before the model load finishes.
-            modelPromise.catch(() => {});
-            const cameraStream = await previewPromise;
-            await modelPromise;
-            acquiredStream = cameraStream;
-            if (!running || stream !== cameraStream) return;
-            cameraMessage.textContent = "Camera and face detection are ready";
-            if (currentStep < poseSteps.length) {
-                instruction.textContent = "Look straight";
-                speakInstruction("FRONT");
-                lastSpokenStep = "FRONT";
-            }
-            detectFace();
-        } catch (error) {
-            acquiredStream?.getTracks().forEach(track => track.stop());
-            stream = null;
-            startButton.disabled = !registeredUSN;
-            stopButton.disabled = true;
-            instruction.textContent = "Camera could not start. Check permission and try again.";
-            cameraMessage.textContent = error.name === "NotAllowedError" ? "Camera permission was denied. Allow camera access in browser settings." : (error.message || "Camera is unavailable.");
-            console.error("Camera initialization failed", error);
-        }
-    })().finally(() => { cameraStartPromise = null; });
-    return cameraStartPromise;
-}
-
-function checkLighting(source = video) {
-
-    const canvas = document.createElement("canvas");
-
-    canvas.width = 160;
-    canvas.height = 120;
-
-    const context = canvas.getContext("2d");
-
-    context.drawImage(source, 0, 0, 160, 120);
-
-    const image = context.getImageData(
-        0, 0, 160, 120
-    );
-
-    let totalBrightness = 0;
-
-    for (let i = 0; i < image.data.length; i += 4) {
-
-        const brightness =
-            (image.data[i] +
-             image.data[i + 1] +
-             image.data[i + 2]) / 3;
-
-        totalBrightness += brightness;
-    }
-
-    const average =
-        totalBrightness / (image.data.length / 4);
-
-    if (average < 65) {
-
-        lightStatus.textContent =
-            "Lighting: Too dark - Move to a brighter place";
-
-        lightStatus.style.color = "red";
-
-        return false;
-
-    } else {
-
-        lightStatus.textContent =
-            "Lighting: Sufficient";
-
-        lightStatus.style.color = "green";
-
-        return true;
-    }
-}
-
-function checkBlur(source = video) {
-
-    const canvas = document.createElement("canvas");
-
-    canvas.width = 160;
-    canvas.height = 120;
-
-    const context = canvas.getContext("2d");
-
-    context.drawImage(source, 0, 0, 160, 120);
-
-    const pixels = context.getImageData(
-        0, 0, 160, 120
-    ).data;
-
-    const gray = new Float32Array(160 * 120);
-
-    for (let i = 0; i < gray.length; i++) {
-
-        const j = i * 4;
-
-        gray[i] =
-            0.299 * pixels[j] +
-            0.587 * pixels[j + 1] +
-            0.114 * pixels[j + 2];
-    }
-
-    let sum = 0;
-    let sumSquares = 0;
-    let count = 0;
-
-    for (let y = 1; y < 119; y++) {
-
-        for (let x = 1; x < 159; x++) {
-
-            const i = y * 160 + x;
-
-            const laplacian =
-                gray[i - 160] +
-                gray[i + 160] +
-                gray[i - 1] +
-                gray[i + 1] -
-                4 * gray[i];
-
-            sum += laplacian;
-            sumSquares += laplacian * laplacian;
-
-            count++;
-        }
-    }
-
-    const mean = sum / count;
-
-    const variance =
-        sumSquares / count - mean * mean;
-
-    // Initial heuristic; calibrate with real camera samples.
-    if (variance < 40) {
-
-        blurStatus.textContent =
-            "Image clarity: Possibly blurred";
-
-        blurStatus.style.color = "red";
-
-        return false;
-
-    } else {
-
-        blurStatus.textContent =
-            "Image clarity: Looks clear";
-
-        blurStatus.style.color = "green";
-
-        return true;
-    }
-}
-
-function getHeadPoseMetrics(landmarks) {
+function getPoseMetrics(landmarks) {
     const nose = landmarks[1];
     const leftEye = landmarks[33];
     const rightEye = landmarks[263];
     const forehead = landmarks[10];
     const chin = landmarks[152];
-
     const eyeCenterX = (leftEye.x + rightEye.x) / 2;
-    const eyeDistance = Math.abs(rightEye.x - leftEye.x);
+    const eyeDistance = Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y);
     const eyeCenterY = (leftEye.y + rightEye.y) / 2;
     const faceHeight = Math.abs(chin.y - forehead.y);
-
+    const xs = landmarks.map(point => point.x);
+    const ys = landmarks.map(point => point.y);
     return {
-        yaw: eyeDistance > 0 ? (nose.x - eyeCenterX) / eyeDistance : 0,
-        pitch: faceHeight > 0 ? (nose.y - eyeCenterY) / faceHeight : 0
+        yaw: eyeDistance ? (nose.x - eyeCenterX) / eyeDistance : 0,
+        pitch: faceHeight ? (nose.y - eyeCenterY) / faceHeight : 0,
+        roll: Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x),
+        width: Math.max(...xs) - Math.min(...xs),
+        height: Math.max(...ys) - Math.min(...ys)
     };
 }
 
-function calibrateNeutralPitch(landmarks) {
-    const { yaw, pitch } = getHeadPoseMetrics(landmarks);
-
-    if (Math.abs(yaw) > 0.12) {
-        neutralPitchSamples = [];
-        instruction.textContent = "Look straight at the camera to calibrate";
-        return false;
-    }
-
-    neutralPitchSamples.push(pitch);
-    if (neutralPitchSamples.length < 18) {
-        instruction.textContent = `Keep looking straight for calibration (${neutralPitchSamples.length}/18)`;
-        return false;
-    }
-
-    const sorted = [...neutralPitchSamples].sort((a, b) => a - b);
-    neutralPitch = sorted[Math.floor(sorted.length / 2)];
-    neutralPitchSamples = [];
-    const expected = poseSteps[currentStep];
-    instruction.textContent = ({FRONT:"Look straight",LEFT:"Move left",RIGHT:"Move right",UP:"Look up",DOWN:"Look down"}[expected]);
-    if (expected && lastSpokenStep !== expected) {
-        speakInstruction(expected);
-        lastSpokenStep = expected;
-    }
-    return true;
-}
-
-function detectHeadPosition(landmarks) {
-    const { yaw, pitch } = getHeadPoseMetrics(landmarks);
-    const verticalDelta = pitch - (neutralPitch ?? 0.365);
-    const poseThreshold = 0.045;
-
-    // The preview is mirrored for the student; invert camera-space yaw so
-    // physical left/right movement matches the spoken instruction.
-    if (yaw < -0.15) return "RIGHT";
-    if (yaw > 0.15) return "LEFT";
-    if (verticalDelta < -poseThreshold) return "UP";
-    if (verticalDelta > poseThreshold) return "DOWN";
+function detectHeadPosition(metrics) {
+    const verticalDelta = metrics.pitch - (neutralPitch === null ? 0.365 : neutralPitch);
+    if (metrics.yaw < -0.15) return "RIGHT";
+    if (metrics.yaw > 0.15) return "LEFT";
+    if (verticalDelta < -0.045) return "UP";
+    if (verticalDelta > 0.045) return "DOWN";
     return "FRONT";
 }
 
-function calculateEAR(landmarks, eye) {
-    const distance = (a, b) => Math.hypot(
-        landmarks[a].x - landmarks[b].x,
-        landmarks[a].y - landmarks[b].y
-    );
-
-    const vertical1 = distance(eye[1], eye[5]);
-    const vertical2 = distance(eye[2], eye[4]);
-    const horizontal = distance(eye[0], eye[3]);
-
-    return horizontal === 0 ? 0 : (vertical1 + vertical2) / (2 * horizontal);
+function poseDiversity(previous, next) {
+    if (!previous) return Infinity;
+    const yaw = Math.abs(next.yaw - previous.yaw);
+    const pitch = Math.abs(next.pitch - previous.pitch);
+    const roll = Math.abs(next.roll - previous.roll);
+    const size = Math.abs(next.width - previous.width) / Math.max(previous.width, 0.01);
+    return Math.max(yaw, pitch, roll, size);
 }
 
-async function updateProgress(position) {
-    if (currentStep >= poseSteps.length || isCapturing || isUploading) return;
+function frameFingerprint(source) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 8;
+    canvas.height = 8;
+    const context = canvas.getContext("2d", {willReadFrequently:true});
+    context.drawImage(source, 0, 0, 8, 8);
+    const pixels = context.getImageData(0, 0, 8, 8).data;
+    const gray = [];
+    for (let i = 0; i < pixels.length; i += 4) gray.push((pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3);
+    return gray;
+}
 
-    const expected = poseSteps[currentStep];
-    let completed = false;
+function fingerprintDifference(a, b) {
+    if (!a || !b) return Infinity;
+    let total = 0;
+    for (let index = 0; index < a.length; index++) total += Math.abs(a[index] - b[index]);
+    return total / a.length / 255;
+}
 
-    if (position === expected) {
-        instruction.classList.remove("is-hint");
-        stableFrames++;
-        poseInstruction.textContent = `Hold still… ${Math.min(stableFrames, 8)}/8`;
-        updatePoseIndicators(expected, true);
-        if (stableFrames >= 8) completed = true;
-    } else {
-        stableFrames = 0;
-        poseInstruction.textContent = ({FRONT:"Look straight",LEFT:"Move left",RIGHT:"Move right",UP:"Look up",DOWN:"Look down"}[expected]);
-        updatePoseIndicators(expected, false);
+function qualityChecks(metrics, source) {
+    if (metrics.width < 0.13 || metrics.height < 0.13) {
+        faceStatus.textContent = "Face: Too far away — move closer";
+        return false;
     }
+    if (metrics.width > 0.82 || metrics.height > 0.9) {
+        faceStatus.textContent = "Face: Too close — move back";
+        return false;
+    }
+    if (!checkLighting(source) || !checkBlur(source)) return false;
+    return true;
+}
 
-    if (completed) {
-        try {
-            await capturePoseImage(expected);
-        } catch (error) {
-            stableFrames = 0;
-            updatePoseIndicators(expected, false);
-            poseInstruction.textContent = error.message || "Capture failed. Please try the pose again.";
+function checkLighting(source) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 80;
+    canvas.height = 60;
+    const context = canvas.getContext("2d", {willReadFrequently:true});
+    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    let brightness = 0;
+    for (let index = 0; index < data.length; index += 4) brightness += (data[index] + data[index + 1] + data[index + 2]) / 3;
+    const average = brightness / (data.length / 4);
+    const good = average >= 55 && average <= 245;
+    lightStatus.textContent = good ? "Lighting: Good" : (average < 55 ? "Lighting: Too dark" : "Lighting: Too bright");
+    lightStatus.style.color = good ? "green" : "red";
+    return good;
+}
+
+function checkBlur(source) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 80;
+    canvas.height = 60;
+    const context = canvas.getContext("2d", {willReadFrequently:true});
+    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const gray = new Float32Array(80 * 60);
+    for (let i = 0; i < gray.length; i++) {
+        const j = i * 4;
+        gray[i] = 0.299 * pixels[j] + 0.587 * pixels[j + 1] + 0.114 * pixels[j + 2];
+    }
+    let sum = 0;
+    let squares = 0;
+    let samples = 0;
+    for (let y = 1; y < 59; y++) {
+        for (let x = 1; x < 79; x++) {
+            const index = y * 80 + x;
+            const lap = gray[index - 80] + gray[index + 80] + gray[index - 1] + gray[index + 1] - 4 * gray[index];
+            sum += lap;
+            squares += lap * lap;
+            samples++;
+        }
+    }
+    const mean = sum / samples;
+    const variance = squares / samples - mean * mean;
+    const good = variance >= 22;
+    blurStatus.textContent = good ? "Image clarity: Clear" : "Image clarity: Blurry — hold steady";
+    blurStatus.style.color = good ? "green" : "red";
+    return good;
+}
+
+function stageTargetSatisfied(stage, metrics) {
+    const position = detectHeadPosition(metrics);
+    if (stage.key === "DEPTH") {
+        const targetCloser = stageCount() % 2 === 0;
+        if (depthBaseline === null) depthBaseline = metrics.width;
+        return targetCloser ? metrics.width >= depthBaseline * 1.045 : metrics.width <= depthBaseline * 0.955;
+    }
+    return position === stage.key;
+}
+
+function shouldCapture(metrics, fingerprint, now) {
+    if (now - lastCaptureAt < 500) return false;
+    if (!lastAcceptedMetrics) return true;
+    const poseDelta = poseDiversity(lastAcceptedMetrics, metrics);
+    const frameDelta = fingerprintDifference(lastAcceptedFingerprint, fingerprint);
+    if (STAGES[stageIndex].key === "FRONT") return poseDelta >= 0.018 || frameDelta >= 0.035;
+    return poseDelta >= 0.018 && frameDelta >= 0.018;
+}
+
+async function processFrame() {
+    if (!running || busy || video.readyState < 2 || count >= IMAGE_LIMIT || performance.now() < retryAfter) return;
+    busy = true;
+    try {
+        const result = faceLandmarker.detectForVideo(video, performance.now());
+        const faces = result.faceLandmarks || [];
+        if (faces.length === 0) {
+            faceStatus.textContent = "Face: Not detected";
+            if (performance.now() - faceMissingSpokenAt > 7000) {
+                speak("Your face is not visible. Please position your face in front of the camera.");
+                faceMissingSpokenAt = performance.now();
+            }
+            return;
+        }
+        if (faces.length > 1) {
+            faceStatus.textContent = "Multiple faces detected";
+            if (performance.now() - lastQualityPromptAt > 6500) {
+                speak("Only one student should be visible in the camera.", true);
+                lastQualityPromptAt = performance.now();
+            }
             return;
         }
 
-        currentStep++;
-        stableFrames = 0;
-        stepStartedAt = performance.now();
-        instruction.classList.remove("is-hint");
-        updatePoseIndicators();
-        renderProgress();
-
-        if (currentStep === poseSteps.length) {
-            poseInstruction.textContent = "All five images captured. You can upload the database.";
-            submitDataset.disabled = capturedImages.length !== 5;
-        } else {
-            const next = poseSteps[currentStep];
-            poseInstruction.textContent = ({FRONT:"Look straight",LEFT:"Move left",RIGHT:"Move right",UP:"Look up",DOWN:"Look down"}[next]);
-            if (next !== lastSpokenStep) { speakInstruction(next); lastSpokenStep = next; }
-        }
-    }
-}
-
-
-function detectFace() {
-
-    if (!running) return;
-
-    if (video.readyState >= 2) {
-
-        const result = faceLandmarker.detectForVideo(
-            video,
-            performance.now()
-        );
-
-        const faces = result.faceLandmarks;
-
-        if (faces.length === 0) {
-
-            faceStatus.textContent = "Face: Not detected";
-            if (neutralPitch === null) neutralPitchSamples = [];
-            if (currentStep < poseSteps.length) updatePoseIndicators(poseSteps[currentStep], false);
-            if (faceMissingSince === null) faceMissingSince = performance.now();
-            instruction.textContent = "Move your face into the camera frame";
-
-        } else if (faces.length > 1) {
-
-            faceMissingSince = null;
-            faceStatus.textContent =
-                "Multiple faces detected";
-            updatePoseIndicators(currentStep < poseSteps.length ? poseSteps[currentStep] : null, false);
-
-            instruction.textContent =
-                "Only one person should be in the frame";
-
-        } else {
-
-            faceMissingSince = null;
-
-            faceStatus.textContent = "Face: Detected";
-
-            const lightingOK = checkLighting();
-            const clarityOK = checkBlur();
-
-            if (lightingOK && clarityOK) {
-
-                if (neutralPitch === null && currentStep < 5) {
-                    calibrateNeutralPitch(faces[0]);
-                } else {
-                    const position = detectHeadPosition(faces[0]);
-                    updateProgress(position);
-                }
-
-            } else {
-
-                instruction.textContent =
-                    "Improve lighting and image clarity";
-                if (neutralPitch !== null && currentStep < poseSteps.length) {
-                    updatePoseIndicators(poseSteps[currentStep], false);
-                }
+        faceStatus.textContent = "Face: Detected";
+        const metrics = getPoseMetrics(faces[0]);
+        if (!qualityChecks(metrics, video)) {
+            if (performance.now() - lastQualityPromptAt > 6000) {
+                speak(blurStatus.textContent.includes("Blurry")
+                    ? "Please stay steady. The image is not clear."
+                    : "Please move your face into the guide and check the lighting.");
+                lastQualityPromptAt = performance.now();
             }
+            return;
         }
-    }
+        if (neutralPitch === null) {
+            neutralPitchSamples.push(metrics.pitch);
+            setInstruction("Look straight at the camera to calibrate (" + neutralPitchSamples.length + "/15)");
+            if (neutralPitchSamples.length >= 15) {
+                neutralPitchSamples.sort((a, b) => a - b);
+                neutralPitch = neutralPitchSamples[Math.floor(neutralPitchSamples.length / 2)];
+                neutralPitchSamples = [];
+                stageIndex = stageForSavedImages(savedNames);
+                stagePrompt(stageIndex);
+            }
+            return;
+        }
 
-    detectionFrame = requestAnimationFrame(detectFace);
+        if (stageIndex >= STAGES.length) return;
+        const stage = STAGES[stageIndex];
+        if (!stageTargetSatisfied(stage, metrics)) {
+            if (performance.now() - lastQualityPromptAt > 7000) {
+                stagePrompt(stageIndex, true);
+                lastQualityPromptAt = performance.now();
+            }
+            return;
+        }
+
+        const fingerprint = frameFingerprint(video);
+        if (!shouldCapture(metrics, fingerprint, performance.now())) {
+            if (performance.now() - lastQualityPromptAt > 8000) {
+                stagePrompt(stageIndex, true);
+                lastQualityPromptAt = performance.now();
+            }
+            return;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.92));
+        if (!blob) throw new Error("Could not prepare this image. Please try again.");
+        const previousStageIndex = stageIndex;
+        await storeCapturedBlob(blob);
+        if (stageIndex === previousStageIndex) {
+            lastAcceptedMetrics = metrics;
+            lastAcceptedFingerprint = fingerprint;
+        }
+        lastCaptureAt = performance.now();
+        if (count < IMAGE_LIMIT) cameraMessage.textContent = "Saved image " + count + " of " + IMAGE_LIMIT + " to private storage.";
+    } catch (error) {
+        cameraMessage.textContent = error.message || "Image could not be saved. Retrying when a suitable frame appears.";
+        retryAfter = performance.now() + 1500;
+        try {
+            const status = await refreshCaptureStatus();
+            if (status.complete) {
+                running = false;
+                stopCameraTracks();
+                setInstruction("Congratulations! Your face registration has been completed successfully.", true, true);
+            }
+        } catch {}
+        if (error.message && error.message.includes("403")) {
+            running = false;
+            stopCameraTracks();
+        }
+        console.error("Face capture frame failed", error);
+    } finally {
+        busy = false;
+    }
 }
 
+function detectLoop() {
+    if (!running) return;
+    void processFrame().finally(() => {
+        if (running) requestAnimationFrame(detectLoop);
+    });
+}
 
-function stopCamera(resetProgress = false) {
-
-    running = false;
-    if (detectionFrame !== null) cancelAnimationFrame(detectionFrame);
-    detectionFrame = null;
-    if (resetProgress) resetCaptureProgress();
-    faceMissingSince = null;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-
+function stopCameraTracks() {
     if (stream) {
-
         stream.getTracks().forEach(track => track.stop());
-
         stream = null;
     }
-
     video.srcObject = null;
-
-    startButton.disabled = false;
     stopButton.disabled = true;
-
-    cameraMessage.textContent = "Camera stopped";
-
-    if (resetProgress) instruction.textContent = "Capture reset. Click Start Camera.";
-    else if (capturedImages.length < 5) instruction.textContent = "Progress saved. Click Start Camera to continue.";
+    startButton.disabled = count >= IMAGE_LIMIT || !captureOwner;
+    cameraFacing.disabled = false;
 }
 
-submitDataset.addEventListener("click", () => {
-    submitStudentDataset();
-});
+async function startCamera() {
+    if (running || count >= IMAGE_LIMIT) return;
+    if (!captureOwner || !captureOwner.email || !captureOwner.mobile) {
+        showError(new Error("Return to registration and submit the student's details before starting face capture."));
+        return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showError(new Error("This browser does not support camera access. Use a current browser over HTTPS or localhost."));
+        return;
+    }
+    try {
+        startButton.disabled = true;
+        cameraMessage.textContent = "Checking saved images and requesting camera permission...";
+        const status = await refreshCaptureStatus();
+        if (status.complete) {
+            setInstruction("Your registration and face data have already been completed successfully. You cannot register again.");
+            cameraMessage.textContent = "Face registration is already complete.";
+            return;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+            video:{facingMode:{ideal:cameraFacing.value || "user"}, width:{ideal:1280}, height:{ideal:720}},
+            audio:false
+        });
+        video.srcObject = stream;
+        await video.play();
+        for (const track of stream.getVideoTracks()) {
+            track.addEventListener("ended", () => {
+                if (running) {
+                    running = false;
+                    cameraMessage.textContent = "Camera disconnected. Saved images are safe; start the camera to resume.";
+                    stopCameraTracks();
+                }
+            }, {once:true});
+        }
+        if (!faceLandmarker) await loadFaceModel();
+        running = true;
+        busy = false;
+        neutralPitch = null;
+        neutralPitchSamples = [];
+        lastAcceptedMetrics = null;
+        lastAcceptedFingerprint = null;
+        startButton.disabled = true;
+        stopButton.disabled = false;
+        cameraFacing.disabled = true;
+        cameraMessage.textContent = "Camera active. Keep one face inside the guide.";
+        stageIndex = stageForSavedImages(savedNames);
+        stagePrompt(stageIndex);
+        detectLoop();
+    } catch (error) {
+        running = false;
+        stopCameraTracks();
+        const message = error.name === "NotAllowedError"
+            ? "Camera permission was denied. Allow camera access in browser settings."
+            : error.name === "NotFoundError"
+                ? "No camera was found on this device."
+                : error.name === "NotReadableError"
+                    ? "The camera is in use by another app or could not be started."
+                    : (error.message || "Camera initialization failed.");
+        showError(new Error(message));
+        startButton.disabled = false;
+    }
+}
 
-startButton.addEventListener("click", startCamera);
+function initialize() {
+    if (!registeredUSN || !captureOwner) {
+        studentSession.textContent = "Registration details are missing. Return to the registration page first.";
+        startButton.disabled = true;
+        setInstruction("Register a student before starting face capture.");
+        return;
+    }
+    studentSession.textContent = "Student: " + (captureOwner.name || "Registered student") + " — USN: " + registeredUSN;
+    count = 0;
+    savedNames = new Set();
+    stageIndex = 0;
+    setProgress();
+    refreshCaptureStatus().then(status => {
+        if (status.complete) {
+            setInstruction("Your registration and face data have already been completed successfully. You cannot register again.");
+            cameraMessage.textContent = "Face registration is already complete.";
+            startButton.disabled = true;
+        } else {
+            cameraMessage.textContent = status.image_count
+                ? "Resuming from " + status.image_count + " images saved in private storage."
+                : "Ready to capture face images.";
+            startButton.disabled = false;
+        }
+    }).catch(error => {
+        showError(error);
+        startButton.disabled = true;
+    });
+}
 
 voiceGuidance.addEventListener("change", () => {
-    if (!voiceGuidance.checked && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    if (!voiceGuidance.checked) cancelVoice();
+    else if (running) stagePrompt(stageIndex, true);
 });
-
+startButton.addEventListener("click", startCamera);
+stopButton.addEventListener("click", () => {
+    running = false;
+    cancelVoice();
+    stopCameraTracks();
+    cameraMessage.textContent = "Camera stopped. Saved images are safe; start again to resume.";
+});
 cameraFacing.addEventListener("change", async () => {
-    if (!running || isUploading || isCapturing) return;
-    stopCamera(false);
+    if (!running || busy) return;
+    running = false;
+    stopCameraTracks();
     await startCamera();
 });
-
-stopButton.addEventListener("click", stopCamera);
-
-restartButton.addEventListener("click", () => {
-    if (isUploading) return;
-    resetCaptureProgress();
-    faceMissingSince = null;
-
-    if (running) {
-        instruction.textContent = "Look straight at the camera for head-pose calibration";
-        cameraMessage.textContent = "Capture restarted from 0%. Complete all steps with the same person.";
-        speakInstruction("FRONT");
-    } else {
-        instruction.textContent = "Capture reset to 0%. Click Start Camera.";
-        cameraMessage.textContent = "Capture sequence reset";
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden && running) {
+        running = false;
+        cancelVoice();
+        stopCameraTracks();
+        cameraMessage.textContent = "Capture paused. Saved images are safe; start the camera to resume.";
     }
 });
-
-document.querySelectorAll(".pose-status[data-pose]").forEach((button) => {
-    button.addEventListener("click", async () => {
-        const index = poseSteps.indexOf(button.dataset.pose);
-        if (index < 0 || index >= capturedImages.length || isUploading || isCapturing) return;
-        capturedImages.length = index;
-        currentStep = index;
-        stableFrames = 0;
-        await saveCapturedImages();
-        renderProgress();
-        updatePoseIndicators();
-        instruction.textContent = "Retake " + button.dataset.pose.toLowerCase();
-        poseInstruction.textContent = "Look at the highlighted pose";
-        if (!running) await startCamera();
-    });
-});
-
-document.addEventListener("visibilitychange", () => {
-    if (document.hidden && "speechSynthesis" in window) window.speechSynthesis.cancel();
-    if (document.hidden && running && !isUploading) stopCamera(false);
-});
-
 window.addEventListener("pagehide", () => {
+    running = false;
     if (stream) stream.getTracks().forEach(track => track.stop());
+    cancelVoice();
 });
 
-restartButton.disabled = false;
-captureRestorePromise = restoreCapturedImages();
+initialize();

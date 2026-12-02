@@ -166,6 +166,26 @@ video {
     cursor: default;
 }
 
+.face-guide {
+    position: absolute;
+    inset: 9% 27%;
+    border: 3px dashed rgba(255, 255, 255, .85);
+    border-radius: 50%;
+    pointer-events: none;
+    box-shadow: 0 0 0 999px rgba(0, 0, 0, .08);
+}
+
+.capture-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+    color: #344054;
+    font-weight: 600;
+}
+
+.capture-summary p { margin: 4px 0; }
+
 .pose-status.is-active {
     border-color: #b42318;
     background: #fee4e2;
@@ -195,6 +215,9 @@ button:disabled {
 
 .pose-status:not(:disabled) { min-height: 44px; }
 
+.pose-status.is-complete { background: #d1fadf; border-color: #039855; color: #05603a; }
+.pose-status.is-active { background: #fee4e2; border-color: #b42318; color: #912018; }
+
 @media (max-width: 600px) {
     body { padding: 10px; }
     .container { padding: 16px 12px; }
@@ -203,10 +226,8 @@ button:disabled {
     .buttons { flex-wrap: wrap; }
     .buttons button, .submit-button { min-height: 48px; }
     .status-box { padding: 12px 9px; }
-}
-
-#restartCapture {
-    background: #a45b13;
+    .capture-summary { grid-template-columns: 1fr; gap: 0; }
+    .face-guide { inset: 8% 22%; }
 }
 
 .note {
