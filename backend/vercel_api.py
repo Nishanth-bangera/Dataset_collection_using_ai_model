@@ -101,11 +101,26 @@ def _student_exists(usn: str) -> bool:
 
 
 def _get_student(usn: str) -> dict | None:
-    result = (
-        get_supabase().table("students")
-        .select("name,usn,email,mobile,face_capture_count")
-        .eq("usn", usn).limit(1).execute()
-    )
+    try:
+        result = (
+            get_supabase().table("students")
+            .select("name,usn,email,mobile,face_capture_count")
+            .eq("usn", usn).limit(1).execute()
+        )
+    except APIError as error:
+        message = str(error).casefold()
+        capture_columns = (
+            "registration_status",
+            "face_capture_count",
+            "face_registration_completed_at",
+            "face_dataset_path",
+        )
+        if any(column in message for column in capture_columns):
+            raise HTTPException(
+                status_code=503,
+                detail="The Supabase database needs the face-registration upgrade. Run backend/schema.sql in the Supabase SQL Editor, then retry.",
+            ) from error
+        raise
     return result.data[0] if result.data else None
 
 

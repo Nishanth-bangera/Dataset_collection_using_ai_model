@@ -6,6 +6,20 @@ const API_BASE_URL = window.location.port === "5500"
     ? "http://127.0.0.1:8000"
     : "";
 
+async function readApiResponse(response) {
+    const responseText = await response.text();
+    let result;
+    try {
+        result = responseText ? JSON.parse(responseText) : {};
+    } catch {
+        result = {detail: responseText || "The server returned an empty response."};
+    }
+    if (!response.ok) {
+        throw new Error(result.detail || ("Request failed (" + response.status + ")."));
+    }
+    return result;
+}
+
 form.addEventListener("submit", async function(event) {
     event.preventDefault();
 
@@ -31,11 +45,7 @@ form.addEventListener("submit", async function(event) {
             }
         );
 
-        const result = await response.json();
-
-        if (!response.ok) {
-            throw new Error(result.detail || "Registration failed");
-        }
+        const result = await readApiResponse(response);
 
         if (result.dataset_completed) {
             message.textContent = "Your registration and face data have already been completed successfully. You cannot register again.";
