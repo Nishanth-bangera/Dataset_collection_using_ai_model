@@ -42,6 +42,7 @@ let faceLandmarker = null;
 let faceModelPromise = null;
 let running = false;
 let processingFrame = false;
+let capturePreparing = false;
 let count = 0;
 let savedNames = new Set();
 let browserSupabasePromise = null;
