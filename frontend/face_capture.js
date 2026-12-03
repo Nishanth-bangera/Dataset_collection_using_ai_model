@@ -17,9 +17,15 @@ const studentSession = document.getElementById("studentSession");
 const stageProgress = document.getElementById("stageProgress");
 const captureCountText = document.getElementById("captureCount");
 const remainingCountText = document.getElementById("remainingCount");
+const leftMovementProgress = document.getElementById("leftMovementProgress");
+const rightMovementProgress = document.getElementById("rightMovementProgress");
+const leftMovementCount = document.getElementById("leftMovementCount");
+const rightMovementCount = document.getElementById("rightMovementCount");
 const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
 const IMAGE_LIMIT = 45;
+const LEFT_TARGET = 22;
+const RIGHT_TARGET = IMAGE_LIMIT - LEFT_TARGET;
 const CAPTURE_INTERVAL_MS = 420;
 const MAX_PENDING_IMAGES = 3;
 const fingerprintCanvas = document.createElement("canvas");
@@ -79,6 +85,18 @@ function setProgress() {
         item.classList.toggle("is-complete", observedPoses.has(item.dataset.stage));
         item.classList.remove("is-active");
     });
+    const leftCount = Math.min(safeCount, LEFT_TARGET);
+    const rightCount = Math.max(0, safeCount - LEFT_TARGET);
+    leftMovementCount.textContent = leftCount + "/" + LEFT_TARGET + " frames";
+    rightMovementCount.textContent = rightCount + "/" + RIGHT_TARGET + " frames";
+    leftMovementProgress.classList.toggle("is-active", running && safeCount < LEFT_TARGET);
+    leftMovementProgress.classList.toggle("is-complete", leftCount === LEFT_TARGET);
+    rightMovementProgress.classList.toggle("is-active", running && safeCount >= LEFT_TARGET && safeCount < IMAGE_LIMIT);
+    rightMovementProgress.classList.toggle("is-complete", rightCount === RIGHT_TARGET);
+}
+
+function movementForNextImage() {
+    return count + reservedNames.size < LEFT_TARGET ? "LEFT" : "RIGHT";
 }
 
 function cancelVoice() {
@@ -422,6 +440,15 @@ async function processFrame() {
             latestQualityGood = qualityChecks(metrics, video);
         }
         if (!latestQualityGood) return;
+        const requiredMovement = movementForNextImage();
+        const movingRequiredDirection = requiredMovement === "LEFT"
+            ? metrics.yaw > 0.10
+            : metrics.yaw < -0.10;
+        if (!movingRequiredDirection) {
+            setInstruction(requiredMovement === "LEFT" ? "Move Left" : "Move Right");
+            return;
+        }
+        setInstruction(requiredMovement === "LEFT" ? "Move Left — collecting frames" : "Move Right — collecting frames");
         const fingerprint = frameFingerprint(video);
         if (shouldCapture(metrics, fingerprint, now) && reservedNames.size < MAX_PENDING_IMAGES) {
             queueCurrentFrame(metrics, fingerprint);
@@ -503,7 +530,7 @@ async function startCamera() {
         stopButton.disabled = false;
         cameraFacing.disabled = true;
         cameraMessage.textContent = "Camera active. Keep one face in view and move naturally.";
-        setInstruction("Move your face naturally: look ahead, turn left and right, look up and down, then move closer and farther.", true);
+        setInstruction(count < LEFT_TARGET ? "Move Left" : "Move Right", true);
         setProgress();
         detectLoop();
     } catch (error) {
@@ -552,7 +579,7 @@ function initialize() {
 
 voiceGuidance.addEventListener("change", () => {
     if (!voiceGuidance.checked) cancelVoice();
-    else if (running) speak("Move your face naturally in different directions while the camera captures clear images.");
+    else if (running) speak(count < LEFT_TARGET ? "Move Left" : "Move Right");
 });
 startButton.addEventListener("click", startCamera);
 stopButton.addEventListener("click", () => {

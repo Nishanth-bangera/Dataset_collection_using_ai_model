@@ -186,6 +186,32 @@ video {
 
 .capture-summary p { margin: 4px 0; }
 
+.movement-progress {
+    display: grid;
+    gap: 8px;
+    margin: 14px 0;
+    text-align: left;
+}
+
+.movement-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    padding: 10px 12px;
+    border: 2px solid #98a2b3;
+    border-radius: 8px;
+    background: #fff;
+    color: #344054;
+}
+
+.movement-row > span:last-child { margin-left: auto; }
+.movement-indicator { color: #98a2b3; font-size: 1.2rem; }
+.movement-row.is-active { border-color: #1570ef; background: #eff8ff; color: #175cd3; }
+.movement-row.is-active .movement-indicator { color: #1570ef; }
+.movement-row.is-complete { border-color: #039855; background: #ecfdf3; color: #05603a; }
+.movement-row.is-complete .movement-indicator { color: #039855; }
+
 .pose-status.is-active {
     border-color: #b42318;
     background: #fee4e2;
