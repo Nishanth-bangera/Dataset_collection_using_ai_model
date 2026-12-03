@@ -61,6 +61,7 @@ let latestQualityGood = false;
 let faceWidthBaseline = null;
 let identityVerifiedAt = 0;
 let identityVerificationRunning = false;
+let identityRetryAfter = 0;
 let latestPoseMetrics = null;
 let videoWorkflowStarted = false;
 let videoWorkflowRunning = false;
@@ -434,9 +435,11 @@ async function processFrame() {
         faceStatus.textContent = "Face Detection: Detected";
         if (identityVerificationRunning || now - identityVerifiedAt > IDENTITY_RECHECK_MS) {
             if (identityVerificationRunning) return;
+            if (now < identityRetryAfter) return;
             identityVerificationRunning = true;
             identityVerifiedAt = 0;
             cameraMessage.textContent = "Verifying registered participant… capture paused.";
+            setInstruction("Verifying registered participant… capture paused.");
             try {
                 const canvas = document.createElement("canvas");
                 canvas.width = 320;
@@ -449,17 +452,34 @@ async function processFrame() {
                     reader.onerror = reject;
                     reader.readAsDataURL(blob);
                 }, "image/jpeg", 0.78));
-                const verification = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/verify-identity", {
-                    method:"POST", headers:{"Content-Type":"application/json"},
-                    body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile, image_base64:imageBase64})
-                });
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 12000);
+                let verification;
+                try {
+                    verification = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/verify-identity", {
+                        method:"POST", headers:{"Content-Type":"application/json"},
+                        body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile, image_base64:imageBase64}),
+                        signal:controller.signal
+                    });
+                } catch (error) {
+                    if (error.name === "AbortError") {
+                        throw new Error("Identity check timed out. The recognition service may be offline or not configured.");
+                    }
+                    throw error;
+                } finally {
+                    clearTimeout(timeout);
+                }
                 if (!verification.verified) throw new Error("Identity could not be confirmed. Please face the camera again.");
                 identityVerifiedAt = performance.now();
+                identityRetryAfter = 0;
                 videoWorkflowStarted = true;
                 cameraMessage.textContent = "Registered participant verified.";
+                setInstruction("Registered participant verified. Starting movement instructions…");
             } catch (error) {
                 identityVerifiedAt = 0;
+                identityRetryAfter = performance.now() + 5000;
                 cameraMessage.textContent = error.message || "Identity verification unavailable. Capture is paused.";
+                setInstruction(cameraMessage.textContent);
                 speak("Identity verification failed. Please face the camera again.", true);
                 return;
             } finally {
