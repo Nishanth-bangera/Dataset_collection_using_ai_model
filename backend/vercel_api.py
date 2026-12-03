@@ -6,8 +6,11 @@ module so the Vercel function does not need OpenCV, NumPy, InsightFace, or ONNX.
 
 import json
 import io
+import base64
 import os
 import re
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -63,6 +66,10 @@ class CaptureImageRequest(BaseModel):
 class CaptureOwnerRequest(BaseModel):
     email: str
     mobile: str
+
+
+class CaptureIdentityRequest(CaptureOwnerRequest):
+    image_base64: str
 
 
 def _normalized_usn(raw_usn: str) -> str:
@@ -427,6 +434,40 @@ def face_capture_status(usn: str, request: CaptureOwnerRequest):
     }
 
 
+@app.post("/face-capture/{usn}/verify-identity")
+def verify_capture_identity(usn: str, request: CaptureIdentityRequest):
+    """Proxy a frame to the private recognition service; credentials stay server-side."""
+    usn = _normalized_usn(usn)
+    _capture_owner(usn, request.email, request.mobile)
+    service_url = os.getenv("FACE_RECOGNITION_URL", "").strip().rstrip("/")
+    service_token = os.getenv("FACE_RECOGNITION_SERVICE_TOKEN", "").strip()
+    if not service_url.startswith("https://") or not service_token:
+        raise HTTPException(status_code=503, detail="Identity verification service is not configured")
+    try:
+        image_bytes = base64.b64decode(request.image_base64, validate=True)
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=400, detail="Invalid verification image") from error
+    if not image_bytes or len(image_bytes) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Verification image exceeds the size limit")
+    payload = json.dumps({"expected_usn": usn, "image_base64": request.image_base64}).encode("utf-8")
+    call = urllib.request.Request(
+        service_url + "/verify-expected-identity",
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + service_token},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(call, timeout=8) as response:
+            result = json.loads(response.read(64 * 1024))
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 404, 503):
+            raise HTTPException(status_code=503, detail="Identity verification is unavailable for this user") from error
+        raise HTTPException(status_code=503, detail="Identity verification service rejected the request") from error
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=503, detail="Identity verification service is unreachable") from error
+    return {"verified": bool(result.get("verified")), "reason": result.get("reason", "unverified")}
+
+
 @app.post("/face-capture/{usn}/upload-url")
 def create_capture_image_upload_url(usn: str, request: CaptureImageRequest):
     usn = _normalized_usn(usn)
@@ -537,5 +578,10 @@ def recognition_not_available_yet():
     )
 
 
-# Vercel serves these files on the same origin, so browser API calls use relative URLs.
-app.frontend("/", directory="frontend")
+# Vercel serves these files on the same origin. Keep a local FastAPI fallback so
+# the API can also be imported and exercised outside the Vercel adapter.
+if hasattr(app, "frontend"):
+    app.frontend("/", directory="frontend")
+else:
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")

@@ -62,6 +62,9 @@ let lastDetectionAt = 0;
 let observedPoses = new Set();
 let latestQualityGood = false;
 let faceWidthBaseline = null;
+let identityVerifiedAt = 0;
+let identityVerificationRunning = false;
+const IDENTITY_RECHECK_MS = 2500;
 
 let captureOwner = null;
 try {
@@ -425,14 +428,52 @@ async function processFrame() {
         const faces = result.faceLandmarks || [];
         if (faces.length === 0) {
             faceStatus.textContent = "Face Detection: Not detected";
+            identityVerifiedAt = 0;
             return;
         }
         if (faces.length > 1) {
             faceStatus.textContent = "Multiple faces detected";
+            identityVerifiedAt = 0;
+            cameraMessage.textContent = "Another person detected. Please keep only one person in front of the camera.";
+            speak("Another person detected. Please keep only one person in front of the camera.", true);
             return;
         }
 
         faceStatus.textContent = "Face Detection: Detected";
+        if (identityVerificationRunning || now - identityVerifiedAt > IDENTITY_RECHECK_MS) {
+            if (identityVerificationRunning) return;
+            identityVerificationRunning = true;
+            identityVerifiedAt = 0;
+            cameraMessage.textContent = "Verifying registered participant… capture paused.";
+            try {
+                const canvas = document.createElement("canvas");
+                canvas.width = 320;
+                canvas.height = 240;
+                canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+                const imageBase64 = await new Promise((resolve, reject) => canvas.toBlob(blob => {
+                    if (!blob) return reject(new Error("Could not prepare identity frame"));
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+                    reader.onerror = reject;
+                    reader.readAsDataURL(blob);
+                }, "image/jpeg", 0.78));
+                const verification = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/verify-identity", {
+                    method:"POST", headers:{"Content-Type":"application/json"},
+                    body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile, image_base64:imageBase64})
+                });
+                if (!verification.verified) throw new Error("Identity could not be confirmed. Please face the camera again.");
+                identityVerifiedAt = performance.now();
+                cameraMessage.textContent = "Registered participant verified.";
+            } catch (error) {
+                identityVerifiedAt = 0;
+                cameraMessage.textContent = error.message || "Identity verification unavailable. Capture is paused.";
+                speak("Identity verification failed. Please face the camera again.", true);
+                return;
+            } finally {
+                identityVerificationRunning = false;
+            }
+            return;
+        }
         const metrics = getPoseMetrics(faces[0]);
         observePose(metrics);
         if (now - lastQualityCheckAt > 350) {

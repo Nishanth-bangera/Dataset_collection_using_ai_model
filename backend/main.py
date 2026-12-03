@@ -11,7 +11,10 @@ Storage layout in the 'face-datasets' Supabase Storage bucket:
 """
 
 import io
+import base64
+import hmac
 import json
+import os
 import re
 import zipfile
 import tempfile
@@ -20,7 +23,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from postgrest.exceptions import APIError
@@ -31,6 +34,7 @@ if __package__:
         check_duplicate_face,
         generate_face_embedding,
         recognize_face_from_image,
+        verify_expected_student,
     )
     from .embedding_manager import load_all_embeddings
     from .attendance import create_attendance_table, mark_attendance
@@ -40,6 +44,7 @@ else:
         check_duplicate_face,
         generate_face_embedding,
         recognize_face_from_image,
+        verify_expected_student,
     )
     from embedding_manager import load_all_embeddings
     from attendance import create_attendance_table, mark_attendance
@@ -78,6 +83,11 @@ class Student(BaseModel):
     usn: str
     email: EmailStr
     mobile: str
+
+
+class ExpectedIdentityRequest(BaseModel):
+    expected_usn: str
+    image_base64: str
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -411,3 +421,41 @@ async def recognize_face(file: UploadFile = File(...)):
         "similarity":           best_score,
         "message":              "Recognition candidate found. Verify the matching threshold before marking attendance.",
     }
+
+
+@app.post("/verify-expected-identity")
+def verify_expected_identity(request: ExpectedIdentityRequest, authorization: str | None = Header(default=None)):
+    """Authenticated service endpoint for Vercel; thresholds stay disabled until calibrated."""
+    configured_token = os.getenv("FACE_RECOGNITION_SERVICE_TOKEN", "")
+    presented = authorization.removeprefix("Bearer ") if authorization else ""
+    if not configured_token or not hmac.compare_digest(presented, configured_token):
+        raise HTTPException(status_code=401, detail="Recognition service authentication failed")
+
+    usn = request.expected_usn.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,64}", usn):
+        raise HTTPException(status_code=400, detail="Invalid expected student ID")
+    if not _student_exists_in_db(usn):
+        raise HTTPException(status_code=404, detail="Expected student is not registered")
+    threshold_text = os.getenv("FACE_MATCH_THRESHOLD")
+    margin_text = os.getenv("FACE_MATCH_MARGIN")
+    try:
+        threshold = float(threshold_text) if threshold_text is not None else None
+        margin = float(margin_text) if margin_text is not None else None
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail="Identity matching configuration is invalid") from error
+    if threshold is None or margin is None or not 0 <= threshold <= 1 or not 0 <= margin <= 1:
+        raise HTTPException(status_code=503, detail="Identity matching is disabled pending validation")
+
+    try:
+        image_bytes = base64.b64decode(request.image_base64, validate=True)
+        if not image_bytes or len(image_bytes) > 2 * 1024 * 1024:
+            raise ValueError("invalid image size")
+        image = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("invalid image")
+        result = verify_expected_student(image, usn, threshold, margin)
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=400, detail="Invalid verification image") from error
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Identity verification is unavailable") from error
+    return result

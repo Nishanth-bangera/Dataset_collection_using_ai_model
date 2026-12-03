@@ -71,6 +71,52 @@ def recognize_face_from_image(image):
     }
 
 
+def verify_expected_student(image, expected_usn, threshold, margin):
+    """Match one frame only against the expected student's enrolled embeddings."""
+    result = recognize_face_from_image(image)
+    if not result["success"]:
+        return {"verified": False, "reason": result["message"]}
+    if threshold is None or margin is None:
+        return {"verified": False, "reason": "Identity matching has not been calibrated"}
+
+    if __package__:
+        from .embedding_manager import _download_embedding, load_all_embeddings
+    else:
+        from embedding_manager import _download_embedding, load_all_embeddings
+    enrolled = _download_embedding(expected_usn)
+    if (enrolled.ndim != 2 or not enrolled.shape[0] or not enrolled.shape[1]
+            or not np.isfinite(enrolled).all()):
+        return {"verified": False, "reason": "Expected student's embeddings are invalid"}
+    norms = np.linalg.norm(enrolled, axis=1, keepdims=True)
+    if np.any(norms == 0):
+        return {"verified": False, "reason": "Expected student's embeddings are invalid"}
+
+    query = np.asarray(result["embedding"], dtype=np.float32)
+    if enrolled.shape[1] != query.size:
+        return {"verified": False, "reason": "Embedding dimensions do not match"}
+    enrolled = enrolled / norms
+    expected_score = float(np.max(enrolled @ query))
+
+    # The runner-up is calculated from other enrolled students where available.
+    # Missing/invalid competing embeddings fail closed at the API boundary.
+    others = load_all_embeddings()
+    other_scores = []
+    for usn, values in others.items():
+        if usn.upper() == expected_usn.upper():
+            continue
+        if values.shape[1] != query.size:
+            return {"verified": False, "reason": "An enrolled embedding is incompatible"}
+        other_scores.append(float(np.max(values @ query)))
+    runner_up = max(other_scores, default=-1.0)
+    verified = expected_score >= threshold and expected_score - runner_up >= margin
+    return {
+        "verified": verified,
+        "similarity": expected_score,
+        "margin": expected_score - runner_up,
+        "reason": "match" if verified else "identity confidence is insufficient",
+    }
+
+
 def check_duplicate_face(new_embeddings, current_usn, dataset_dir=DATASET_DIR):
     """Return a possible match against existing students' saved embeddings."""
     new_embeddings = np.asarray(new_embeddings)
