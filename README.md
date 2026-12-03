@@ -37,6 +37,36 @@ that processing stage must create `embeddings.npy` before a student is available
 to the separate recognition backend. The recognition and attendance routes in
 the lightweight Vercel API remain disabled.
 
+### Continuous movement video processing
+
+The existing capture page can record one continuous video after participant
+identity verification. It timestamps the five instructed pose windows, uploads
+the original to `face-datasets/raw_videos/original_recordings/<USN>/` using a
+short-lived signed URL, then calls the configured Python processing service.
+That service splits the original by manifest timestamps and stores clips under
+`processed_clips/<USN>/<session>/<predicted movement>/`, retaining the original.
+It also copies categorized clips and prediction JSON into
+`MOVEMENT_DATASET_DIR/<predicted movement>/` on the processing host (defaults to
+`dataset/`). Set this to persistent storage when deploying the worker.
+Additive `video_sessions` and `video_clips` table definitions and allowed video
+MIME types are in `backend/schema.sql`; apply the SQL manually before enabling
+this feature. No production schema or bucket settings were changed by this code
+update.
+
+Configure `VIDEO_PROCESSOR_URL` in Vercel and set the same random
+`VIDEO_PROCESSOR_SERVICE_TOKEN` in both Vercel and the processing service. Both
+services must be reachable over HTTPS. The processing service runs the existing
+`backend/main.py` with dependencies from `backend/requirements-processing.txt`.
+The worker also exposes authenticated `POST /classify-movement-clip` for a
+standalone uploaded clip. To recover a failed session, resend its original
+`/process-video-session` request with the same session ID and manifest; completed
+clip records are skipped on retry.
+
+Movement classification currently uses an experimental OpenCV optical-flow
+heuristic, not a trained video model. Confidence is a motion-strength score and
+is not calibrated; ambiguous/no-motion clips are marked `Unclassified`. Do not
+use these predictions as validated identity or attendance decisions.
+
 If this project already has Supabase tables, run `backend/schema.sql` in the
 Supabase SQL Editor to add the capture-state columns and private-storage limits.
 

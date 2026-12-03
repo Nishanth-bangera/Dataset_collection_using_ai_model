@@ -17,17 +17,17 @@ const studentSession = document.getElementById("studentSession");
 const stageProgress = document.getElementById("stageProgress");
 const captureCountText = document.getElementById("captureCount");
 const remainingCountText = document.getElementById("remainingCount");
-const leftMovementProgress = document.getElementById("leftMovementProgress");
-const rightMovementProgress = document.getElementById("rightMovementProgress");
-const leftMovementCount = document.getElementById("leftMovementCount");
-const rightMovementCount = document.getElementById("rightMovementCount");
+const videoStatusText = document.getElementById("videoStatus");
 const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
-const IMAGE_LIMIT = 45;
-const LEFT_TARGET = 22;
-const RIGHT_TARGET = IMAGE_LIMIT - LEFT_TARGET;
-const CAPTURE_INTERVAL_MS = 420;
-const MAX_PENDING_IMAGES = 3;
+const IMAGE_LIMIT = 45; // legacy registration status display only
+const MOVEMENT_SEQUENCE = [
+    {name:"Front", stage:"FRONT", instruction:"Look directly at the camera."},
+    {name:"Left", stage:"LEFT", instruction:"Slowly move your head left."},
+    {name:"Right", stage:"RIGHT", instruction:"Slowly move your head right."},
+    {name:"Up", stage:"UP", instruction:"Slowly move your head up."},
+    {name:"Down", stage:"DOWN", instruction:"Slowly move your head down."}
+];
 const fingerprintCanvas = document.createElement("canvas");
 fingerprintCanvas.width = 8;
 fingerprintCanvas.height = 8;
@@ -42,10 +42,6 @@ let faceLandmarker = null;
 let faceModelPromise = null;
 let running = false;
 let processingFrame = false;
-let capturePreparing = false;
-let uploadQueue = [];
-let uploadWorkerRunning = false;
-let reservedNames = new Set();
 let count = 0;
 let savedNames = new Set();
 let browserSupabasePromise = null;
@@ -64,6 +60,13 @@ let latestQualityGood = false;
 let faceWidthBaseline = null;
 let identityVerifiedAt = 0;
 let identityVerificationRunning = false;
+let latestPoseMetrics = null;
+let videoWorkflowStarted = false;
+let videoWorkflowRunning = false;
+let mediaRecorder = null;
+let recordedChunks = [];
+let stopWorkflow = false;
+const completedMovementStages = new Set();
 const IDENTITY_RECHECK_MS = 2500;
 
 let captureOwner = null;
@@ -74,32 +77,20 @@ try {
 }
 
 function setProgress() {
-    const safeCount = Math.min(count, IMAGE_LIMIT);
-    const percent = Math.round(safeCount / IMAGE_LIMIT * 100);
+    const safeCount = count;
+    const percent = Math.round(completedMovementStages.size / MOVEMENT_SEQUENCE.length * 100);
     progressFill.style.width = percent + "%";
-    progressText.textContent = percent + "% Completed";
+    progressText.textContent = completedMovementStages.size + "/" + MOVEMENT_SEQUENCE.length + " movements verified (" + percent + "%)";
     progressTrack.setAttribute("aria-valuenow", String(percent));
-    captureCountText.textContent = "Images captured: " + safeCount + "/" + IMAGE_LIMIT;
-    remainingCountText.textContent = "Images remaining: " + (IMAGE_LIMIT - safeCount);
-    stageProgress.textContent = safeCount >= IMAGE_LIMIT
-        ? "45 images verified and saved"
-        : "Current Activity: " + (running ? "Continuous Face Capture" : "Ready to capture");
-    document.querySelectorAll(".pose-status[data-stage]").forEach(item => {
-        item.classList.toggle("is-complete", observedPoses.has(item.dataset.stage));
-        item.classList.remove("is-active");
+    captureCountText.textContent = "Current movement: " + (instruction.textContent || "Ready");
+    remainingCountText.textContent = "Video upload: " + (videoWorkflowRunning ? "Recording" : "Not started");
+    stageProgress.textContent = "Current Activity: " + (running ? "Guided video recording" : "Ready to record");
+    document.querySelectorAll(".movement-row[data-stage]").forEach(item => {
+        const completed = completedMovementStages.has(item.dataset.stage);
+        item.classList.toggle("is-complete", completed);
+        const status = item.querySelector("span");
+        if (status) status.textContent = completed ? "Verified" : (item.classList.contains("is-active") ? "In progress" : "Waiting");
     });
-    const leftCount = Math.min(safeCount, LEFT_TARGET);
-    const rightCount = Math.max(0, safeCount - LEFT_TARGET);
-    leftMovementCount.textContent = leftCount + "/" + LEFT_TARGET + " frames";
-    rightMovementCount.textContent = rightCount + "/" + RIGHT_TARGET + " frames";
-    leftMovementProgress.classList.toggle("is-active", running && safeCount < LEFT_TARGET);
-    leftMovementProgress.classList.toggle("is-complete", leftCount === LEFT_TARGET);
-    rightMovementProgress.classList.toggle("is-active", running && safeCount >= LEFT_TARGET && safeCount < IMAGE_LIMIT);
-    rightMovementProgress.classList.toggle("is-complete", rightCount === RIGHT_TARGET);
-}
-
-function movementForNextImage() {
-    return count + reservedNames.size < LEFT_TARGET ? "LEFT" : "RIGHT";
 }
 
 function cancelVoice() {
@@ -419,7 +410,7 @@ function shouldCapture(metrics, fingerprint, now) {
 
 async function processFrame() {
     const now = performance.now();
-    if (!running || processingFrame || video.readyState < 2 || count + reservedNames.size >= IMAGE_LIMIT || now < retryAfter) return;
+    if (!running || processingFrame || video.readyState < 2) return;
     if (now - lastDetectionAt < 80) return;
     lastDetectionAt = now;
     processingFrame = true;
@@ -463,6 +454,7 @@ async function processFrame() {
                 });
                 if (!verification.verified) throw new Error("Identity could not be confirmed. Please face the camera again.");
                 identityVerifiedAt = performance.now();
+                videoWorkflowStarted = true;
                 cameraMessage.textContent = "Registered participant verified.";
             } catch (error) {
                 identityVerifiedAt = 0;
@@ -475,27 +467,158 @@ async function processFrame() {
             return;
         }
         const metrics = getPoseMetrics(faces[0]);
+        latestPoseMetrics = metrics;
         observePose(metrics);
         if (now - lastQualityCheckAt > 350) {
             lastQualityCheckAt = now;
             latestQualityGood = qualityChecks(metrics, video);
         }
         if (!latestQualityGood) return;
-        const requiredMovement = movementForNextImage();
-        const movingRequiredDirection = requiredMovement === "LEFT"
-            ? metrics.yaw > 0.10
-            : metrics.yaw < -0.10;
-        if (!movingRequiredDirection) {
-            setInstruction(requiredMovement === "LEFT" ? "Move Left" : "Move Right");
-            return;
-        }
-        setInstruction(requiredMovement === "LEFT" ? "Move Left — collecting frames" : "Move Right — collecting frames");
-        const fingerprint = frameFingerprint(video);
-        if (shouldCapture(metrics, fingerprint, now) && reservedNames.size < MAX_PENDING_IMAGES) {
-            queueCurrentFrame(metrics, fingerprint);
-        }
+        if (videoWorkflowStarted && !videoWorkflowRunning) void runVideoWorkflow();
     } finally {
         processingFrame = false;
+    }
+}
+
+function poseMatches(stage, metrics) {
+    if (!metrics) return false;
+    if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.09 && metrics.pitch >= 0.30 && metrics.pitch <= 0.43;
+    if (stage === "LEFT") return metrics.yaw > 0.10;
+    if (stage === "RIGHT") return metrics.yaw < -0.10;
+    if (stage === "UP") return metrics.pitch < 0.29;
+    if (stage === "DOWN") return metrics.pitch > 0.44;
+    return false;
+}
+
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function countdownFor(movement) {
+    instruction.textContent = movement.name;
+    speak(movement.instruction, true);
+    for (const tick of [3, 2, 1]) {
+        if (stopWorkflow) throw new Error("Recording cancelled");
+        instruction.textContent = movement.name + " — " + tick;
+        await sleep(1000);
+    }
+}
+
+async function waitForVerifiedPose(stage, timeoutMs = 30000) {
+    const started = performance.now();
+    let stableFrames = 0;
+    while (running && !stopWorkflow && performance.now() - started < timeoutMs) {
+        if (identityVerifiedAt && performance.now() - identityVerifiedAt < IDENTITY_RECHECK_MS * 2
+            && poseMatches(stage, latestPoseMetrics)) stableFrames++;
+        else stableFrames = 0;
+        if (stableFrames >= 4) return;
+        await sleep(120);
+    }
+    throw new Error("Movement was not verified. Capture stopped safely; please try again.");
+}
+
+async function uploadCompletedVideo(blob, manifest) {
+    if (!captureOwner) throw new Error("Student registration is missing.");
+    const sessionId = crypto.randomUUID();
+    const extension = blob.type.startsWith("video/mp4") ? ".mp4" : ".webm";
+    const filename = sessionId + extension;
+    const credentials = {email:captureOwner.email, mobile:captureOwner.mobile};
+    const signed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({...credentials, session_id:sessionId, filename})
+    });
+    try {
+        const supabase = await getBrowserSupabaseClient();
+        let lastError;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
+                signed.path, signed.token, new File([blob], filename, {type:blob.type.split(";")[0]}),
+                {contentType:blob.type.split(";")[0], upsert:false}
+            );
+            if (!error) { lastError = null; break; }
+            lastError = error;
+            await sleep(500 * (attempt + 1));
+        }
+        if (lastError) throw new Error("Video upload failed: " + lastError.message);
+        const completed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/complete", {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({...credentials, session_id:sessionId, manifest})
+        });
+        return {sessionId, filename, status:completed.processing_status};
+    } catch (error) {
+        await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/fail", {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({...credentials, session_id:sessionId, error_message:error.message || "Video upload failed"})
+        }).catch(() => {});
+        throw error;
+    }
+}
+
+async function runVideoWorkflow() {
+    if (videoWorkflowRunning || !stream || !window.MediaRecorder) return;
+    videoWorkflowRunning = true;
+    videoWorkflowStarted = false;
+    stopWorkflow = false;
+    const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8"
+        : MediaRecorder.isTypeSupported("video/webm") ? "video/webm" : "video/mp4";
+    recordedChunks = [];
+    const startedAt = performance.now();
+    const manifest = [];
+    mediaRecorder = new MediaRecorder(stream, {mimeType});
+    mediaRecorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
+    mediaRecorder.start(1000);
+    videoStatusText.textContent = "Recording: One continuous video";
+    try {
+        for (let index = 0; index < MOVEMENT_SEQUENCE.length; index++) {
+            const movement = MOVEMENT_SEQUENCE[index];
+            if (index > 0) manifest[index - 1].end_seconds = (performance.now() - startedAt) / 1000;
+            document.querySelectorAll(".movement-row[data-stage]").forEach(row => {
+                row.classList.toggle("is-active", row.dataset.stage === movement.stage);
+            });
+            await countdownFor(movement);
+            const startSeconds = (performance.now() - startedAt) / 1000;
+            videoStatusText.textContent = "Recording — verifying " + movement.name;
+            await waitForVerifiedPose(movement.stage);
+            completedMovementStages.add(movement.stage);
+            videoStatusText.textContent = movement.name + " movement verified";
+            setProgress();
+            manifest.push({movement:movement.name, start_seconds:startSeconds, end_seconds:null,
+                command_at_seconds:(performance.now() - startedAt) / 1000});
+        }
+        manifest[manifest.length - 1].end_seconds = (performance.now() - startedAt) / 1000;
+        const recorderStopped = new Promise(resolve => mediaRecorder.addEventListener("stop", resolve, {once:true}));
+        if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+        await recorderStopped;
+        const blob = new Blob(recordedChunks, {type:mimeType.split(";")[0]});
+        running = false;
+        stopCameraTracks();
+        videoStatusText.textContent = "Uploading original recording…";
+        cameraMessage.textContent = "Video recorded. Uploading to private storage.";
+        const uploadResult = await uploadCompletedVideo(blob, manifest);
+        videoStatusText.textContent = uploadResult.status === "processing" ? "Processing" : "Uploaded — processing pending";
+        for (let attempt = 0; uploadResult.status === "processing" && attempt < 200; attempt++) {
+            await sleep(3000);
+            const status = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/status", {
+                method:"POST", headers:{"Content-Type":"application/json"},
+                body:JSON.stringify({...captureOwner, session_id:uploadResult.sessionId, filename:uploadResult.filename})
+            });
+            videoStatusText.textContent = status.processing_status;
+            if (["completed", "failed"].includes(status.processing_status)) {
+                uploadResult.status = status.processing_status;
+                if (status.error_message) cameraMessage.textContent = status.error_message;
+                break;
+            }
+        }
+        setInstruction(uploadResult.status === "completed"
+            ? "Movement video processing completed."
+            : "Original video is stored. Processing status: " + uploadResult.status + ".");
+    } catch (error) {
+        if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+        videoStatusText.textContent = "Failed: " + (error.message || "recording error");
+        cameraMessage.textContent = error.message || "Recording could not be completed.";
+        setInstruction("Recording paused. Please restart when ready.");
+    } finally {
+        videoWorkflowRunning = false;
+        running = false;
+        stopCameraTracks();
     }
 }
 
@@ -513,18 +636,22 @@ function stopCameraTracks() {
     }
     video.srcObject = null;
     stopButton.disabled = true;
-    startButton.disabled = count >= IMAGE_LIMIT || !captureOwner;
+    startButton.disabled = !captureOwner;
     cameraFacing.disabled = false;
 }
 
 async function startCamera() {
-    if (running || count >= IMAGE_LIMIT) return;
+    if (running || videoWorkflowStarted) return;
     if (!captureOwner || !captureOwner.email || !captureOwner.mobile) {
         showError(new Error("Return to registration and submit the student's details before starting face capture."));
         return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         showError(new Error("This browser does not support camera access. Use a current browser over HTTPS or localhost."));
+        return;
+    }
+    if (!window.MediaRecorder || !(MediaRecorder.isTypeSupported("video/webm") || MediaRecorder.isTypeSupported("video/mp4"))) {
+        showError(new Error("This browser cannot record a supported video format."));
         return;
     }
     try {
@@ -543,13 +670,6 @@ async function startCamera() {
         if (cameraResult.status === "rejected") throw cameraResult.reason;
         if (statusResult.status === "rejected") throw statusResult.reason;
         const status = statusResult.value;
-        if (status.complete) {
-            stopCameraTracks();
-            setInstruction("Your face registration is already completed.");
-            cameraMessage.textContent = "Face registration is already complete.";
-            startButton.disabled = true;
-            return;
-        }
         for (const track of stream.getVideoTracks()) {
             track.addEventListener("ended", () => {
                 if (running) {
@@ -571,7 +691,7 @@ async function startCamera() {
         stopButton.disabled = false;
         cameraFacing.disabled = true;
         cameraMessage.textContent = "Camera active. Keep one face in view and move naturally.";
-        setInstruction(count < LEFT_TARGET ? "Move Left" : "Move Right", true);
+        setInstruction("Verifying registered participant…", true);
         setProgress();
         detectLoop();
     } catch (error) {
@@ -603,9 +723,9 @@ function initialize() {
     setProgress();
     refreshCaptureStatus().then(status => {
         if (status.complete) {
-            setInstruction("Your registration and face data have already been completed successfully. You cannot register again.");
-            cameraMessage.textContent = "Face registration is already complete.";
-            startButton.disabled = true;
+            setInstruction("Your face registration is complete. Start a guided movement video when ready.");
+            cameraMessage.textContent = "Ready to record a separate movement video.";
+            startButton.disabled = false;
         } else {
             cameraMessage.textContent = status.image_count
                 ? "Resuming from " + status.image_count + " images saved in private storage."
@@ -620,10 +740,11 @@ function initialize() {
 
 voiceGuidance.addEventListener("change", () => {
     if (!voiceGuidance.checked) cancelVoice();
-    else if (running) speak(count < LEFT_TARGET ? "Move Left" : "Move Right");
+    else if (running) speak("Follow the movement shown on screen.");
 });
 startButton.addEventListener("click", startCamera);
 stopButton.addEventListener("click", () => {
+    stopWorkflow = true;
     running = false;
     cancelVoice();
     stopCameraTracks();

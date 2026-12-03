@@ -16,14 +16,17 @@ import hmac
 import json
 import os
 import re
+import shutil
+import urllib.request
 import zipfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, UploadFile, File, Header
+from fastapi import FastAPI, HTTPException, UploadFile, File, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from postgrest.exceptions import APIError
@@ -38,6 +41,7 @@ if __package__:
     )
     from .embedding_manager import load_all_embeddings
     from .attendance import create_attendance_table, mark_attendance
+    from .video_processing import classify_clip, split_and_classify
 else:
     from database import get_supabase
     from face_processing import (
@@ -48,6 +52,7 @@ else:
     )
     from embedding_manager import load_all_embeddings
     from attendance import create_attendance_table, mark_attendance
+    from video_processing import classify_clip, split_and_classify
 
 # ── App setup ────────────────────────────────────────────────────────────────
 
@@ -83,6 +88,13 @@ class Student(BaseModel):
     usn: str
     email: EmailStr
     mobile: str
+
+
+class VideoProcessingRequest(BaseModel):
+    usn: str
+    session_id: str
+    video_path: str
+    movement_manifest: list[dict]
 
 
 class ExpectedIdentityRequest(BaseModel):
@@ -459,3 +471,112 @@ def verify_expected_identity(request: ExpectedIdentityRequest, authorization: st
     except Exception as error:
         raise HTTPException(status_code=503, detail="Identity verification is unavailable") from error
     return result
+
+
+def _process_video_job(request: VideoProcessingRequest):
+    db = get_supabase()
+    table = db.table("video_sessions")
+    try:
+        table.update({"processing_status": "processing", "error_message": None}).eq("session_id", request.session_id).execute()
+        storage = db.storage.from_(STORAGE_BUCKET)
+        signed = storage.create_signed_url(request.video_path, 3600)
+        signed_url = signed.get("signedURL") or signed.get("signedUrl")
+        if not signed_url:
+            raise ValueError("Could not create a temporary raw-video URL")
+        with tempfile.TemporaryDirectory(prefix="movement-video-") as work_dir:
+            root = Path(work_dir)
+            source = root / "original.webm"
+            with urllib.request.urlopen(signed_url, timeout=30) as response, source.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+            table.update({"processing_status": "splitting"}).eq("session_id", request.session_id).execute()
+            results = split_and_classify(source, request.movement_manifest, root / "clips", request.session_id)
+            table.update({"processing_status": "classifying"}).eq("session_id", request.session_id).execute()
+            for result in results:
+                predicted = result["predicted_movement"]
+                dataset_root = Path(os.getenv("MOVEMENT_DATASET_DIR", "dataset")).resolve()
+                category_dir = dataset_root / predicted
+                category_dir.mkdir(parents=True, exist_ok=True)
+                local_clip = category_dir / result["filename"]
+                if not local_clip.exists():
+                    shutil.copy2(result["clip_path"], local_clip)
+                metadata_path = local_clip.with_suffix(".json")
+                if not metadata_path.exists():
+                    metadata_path.write_text(json.dumps({
+                        key: value for key, value in result.items() if key != "clip_path"
+                    }, indent=2), encoding="utf-8")
+                destination = f"processed_clips/{request.usn}/{request.session_id}/{predicted}/{result['filename']}"
+                clip_id = f"{request.session_id}-{result['filename'].rsplit('_', 1)[-1].split('.')[0]}"
+                existing = db.table("video_clips").select("clip_id").eq("clip_id", clip_id).limit(1).execute().data or []
+                if existing:
+                    continue
+                folder = "/".join(destination.split("/")[:-1])
+                files = storage.list(folder) or []
+                if not any(item.get("name") == result["filename"] for item in files):
+                    clip_data = Path(result["clip_path"]).read_bytes()
+                    storage.upload(destination, clip_data, {"content-type": "video/mp4", "upsert": "false"})
+                db.table("video_clips").insert({
+                    "clip_id": clip_id, "session_id": request.session_id,
+                    "usn": request.usn, "storage_path": destination,
+                    "predicted_movement": predicted, "confidence": result["confidence"],
+                    "expected_movement": result["expected_movement"],
+                    "movement_features": result["features"],
+                    "start_seconds": result["start_seconds"], "end_seconds": result["end_seconds"],
+                }).execute()
+        table.update({"processing_status": "completed"}).eq("session_id", request.session_id).execute()
+    except Exception as error:
+        table.update({"processing_status": "failed", "error_message": str(error)[:500]}).eq("session_id", request.session_id).execute()
+
+
+@app.post("/process-video-session", status_code=202)
+def process_video_session(request: VideoProcessingRequest, background_tasks: BackgroundTasks,
+                          authorization: str | None = Header(default=None)):
+    token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "")
+    supplied = authorization.removeprefix("Bearer ") if authorization else ""
+    if not token or not hmac.compare_digest(supplied, token):
+        raise HTTPException(status_code=401, detail="Video processor authentication failed")
+    if not re.fullmatch(r"[A-Z0-9]{1,64}", request.usn.strip().upper()):
+        raise HTTPException(status_code=400, detail="Invalid student ID")
+    expected_prefix = f"raw_videos/original_recordings/{quote(request.usn.strip().upper(), safe='-_.~')}/"
+    if not request.video_path.startswith(expected_prefix):
+        raise HTTPException(status_code=400, detail="Video path is outside the student's raw recording folder")
+    labels = [item.get("movement") for item in request.movement_manifest]
+    if len(labels) != 5 or set(labels) != {"Front", "Left", "Right", "Up", "Down"}:
+        raise HTTPException(status_code=400, detail="A timestamped interval is required for each movement")
+    background_tasks.add_task(_process_video_job, request)
+    return {"session_id": request.session_id, "processing_status": "processing"}
+
+
+@app.post("/classify-movement-clip")
+async def classify_movement_clip(file: UploadFile = File(...),
+                                 authorization: str | None = Header(default=None)):
+    """Classify an independently supplied short clip with the experimental visual heuristic."""
+    token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "")
+    supplied = authorization.removeprefix("Bearer ") if authorization else ""
+    if not token or not hmac.compare_digest(supplied, token):
+        raise HTTPException(status_code=401, detail="Video processor authentication failed")
+    suffix = Path(file.filename or "clip.mp4").suffix.lower()
+    if suffix not in {".mp4", ".webm", ".mov", ".avi", ".mkv"}:
+        suffix = ".mp4"
+    try:
+        with tempfile.TemporaryDirectory(prefix="movement-classify-") as work_dir:
+            source = Path(work_dir) / ("input" + suffix)
+            size = 0
+            with source.open("wb") as output:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 100 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Clip exceeds 100 MB")
+                    output.write(chunk)
+            if not size:
+                raise HTTPException(status_code=400, detail="Clip is empty")
+            predicted, confidence, features = classify_clip(source)
+            if features.get("error") == "clip could not be decoded":
+                raise HTTPException(status_code=400, detail="Clip could not be decoded")
+            return {"predicted_movement": predicted, "confidence": confidence,
+                    "features": features, "classifier": "experimental_opencv_optical_flow"}
+    finally:
+        await file.close()

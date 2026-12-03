@@ -72,6 +72,21 @@ class CaptureIdentityRequest(CaptureOwnerRequest):
     image_base64: str
 
 
+class VideoSessionRequest(CaptureOwnerRequest):
+    session_id: str
+    filename: str
+
+
+class VideoCompleteRequest(CaptureOwnerRequest):
+    session_id: str
+    manifest: list[dict]
+
+
+class VideoFailureRequest(CaptureOwnerRequest):
+    session_id: str
+    error_message: str
+
+
 def _normalized_usn(raw_usn: str) -> str:
     usn = raw_usn.strip().upper()
     if not usn or len(usn) > 64 or "/" in usn or "\\" in usn:
@@ -466,6 +481,96 @@ def verify_capture_identity(usn: str, request: CaptureIdentityRequest):
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         raise HTTPException(status_code=503, detail="Identity verification service is unreachable") from error
     return {"verified": bool(result.get("verified")), "reason": result.get("reason", "unverified")}
+
+
+@app.post("/face-capture/{usn}/video-session")
+def create_video_session(usn: str, request: VideoSessionRequest):
+    """Create metadata and a one-time private Storage upload URL for one recording."""
+    usn = _normalized_usn(usn)
+    _capture_owner(usn, request.email, request.mobile)
+    if not re.fullmatch(r"[a-f0-9-]{32,36}", request.session_id):
+        raise HTTPException(status_code=400, detail="Invalid recording session ID")
+    if request.filename not in {request.session_id + ".webm", request.session_id + ".mp4"}:
+        raise HTTPException(status_code=400, detail="Invalid recording filename")
+    path = f"raw_videos/original_recordings/{_storage_folder(usn)}/{request.filename}"
+    try:
+        signed = get_supabase().storage.from_(STORAGE_BUCKET).create_signed_upload_url(
+            path, CreateSignedUploadUrlOptions(upsert="false")
+        )
+        get_supabase().table("video_sessions").insert({
+            "session_id": request.session_id, "usn": usn, "raw_video_path": path,
+            "processing_status": "uploading", "movement_manifest": [],
+        }).execute()
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Could not initialize private video upload") from error
+    return {"bucket": STORAGE_BUCKET, "path": signed["path"], "token": signed["token"]}
+
+
+@app.post("/face-capture/{usn}/video-session/complete")
+def complete_video_session(usn: str, request: VideoCompleteRequest):
+    usn = _normalized_usn(usn)
+    _capture_owner(usn, request.email, request.mobile)
+    if len(request.manifest) != 5 or {item.get("movement") for item in request.manifest} != {"Front", "Left", "Right", "Up", "Down"}:
+        raise HTTPException(status_code=400, detail="A timestamped interval is required for each movement")
+    db = get_supabase()
+    rows = db.table("video_sessions").select("raw_video_path,processing_status").eq("session_id", request.session_id).eq("usn", usn).limit(1).execute().data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Recording session not found")
+    path = rows[0]["raw_video_path"]
+    try:
+        files = db.storage.from_(STORAGE_BUCKET).list("/".join(path.split("/")[:-1])) or []
+        if not any(item.get("name") == path.split("/")[-1] for item in files):
+            raise HTTPException(status_code=400, detail="Original video is not present in private storage")
+        db.table("video_sessions").update({
+            "processing_status": "uploaded", "movement_manifest": request.manifest,
+        }).eq("session_id", request.session_id).eq("usn", usn).execute()
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Could not confirm private video upload") from error
+    processing_status = "uploaded"
+    worker_url = os.getenv("VIDEO_PROCESSOR_URL", "").strip().rstrip("/")
+    worker_token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "").strip()
+    if worker_url.startswith("https://") and worker_token:
+        process_payload = json.dumps({
+            "usn": usn, "session_id": request.session_id,
+            "video_path": path, "movement_manifest": request.manifest,
+        }).encode("utf-8")
+        call = urllib.request.Request(worker_url + "/process-video-session", data=process_payload,
+            headers={"Content-Type":"application/json", "Authorization":"Bearer " + worker_token}, method="POST")
+        try:
+            with urllib.request.urlopen(call, timeout=8) as response:
+                json.loads(response.read(64 * 1024))
+            processing_status = "processing"
+        except Exception:
+            get_supabase().table("video_sessions").update({
+                "processing_status":"failed", "error_message":"Processing worker could not be reached",
+            }).eq("session_id", request.session_id).eq("usn", usn).execute()
+            processing_status = "failed"
+    return {"session_id": request.session_id, "processing_status": processing_status}
+
+
+@app.post("/face-capture/{usn}/video-session/status")
+def video_session_status(usn: str, request: VideoSessionRequest):
+    usn = _normalized_usn(usn)
+    _capture_owner(usn, request.email, request.mobile)
+    rows = get_supabase().table("video_sessions").select(
+        "processing_status,error_message,created_at"
+    ).eq("session_id", request.session_id).eq("usn", usn).limit(1).execute().data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Recording session not found")
+    return rows[0]
+
+
+@app.post("/face-capture/{usn}/video-session/fail")
+def fail_video_session(usn: str, request: VideoFailureRequest):
+    usn = _normalized_usn(usn)
+    _capture_owner(usn, request.email, request.mobile)
+    get_supabase().table("video_sessions").update({
+        "processing_status": "failed",
+        "error_message": request.error_message[:500] or "Recording or upload failed",
+    }).eq("session_id", request.session_id).eq("usn", usn).execute()
+    return {"session_id": request.session_id, "processing_status": "failed"}
 
 
 @app.post("/face-capture/{usn}/upload-url")

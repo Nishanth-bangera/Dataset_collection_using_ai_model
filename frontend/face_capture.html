@@ -40,16 +40,20 @@
 
             <div class="capture-summary" aria-live="polite">
                 <p id="stageProgress">Current Activity: Ready to capture</p>
-                <p id="captureCount">Images captured: 0/45</p>
-                <p id="remainingCount">Images remaining: 45</p>
+                <p id="videoStatus">Recording status: Ready</p>
+                <p id="captureCount">Movement: Front</p>
+                <p id="remainingCount">Video upload: Not started</p>
             </div>
 
-            <div class="movement-progress" aria-live="polite" aria-label="Movement capture progress">
-                <p id="leftMovementProgress" class="movement-row"><span class="movement-indicator" aria-hidden="true">✓</span> Move Left <span id="leftMovementCount">0/22 frames</span></p>
-                <p id="rightMovementProgress" class="movement-row"><span class="movement-indicator" aria-hidden="true">✓</span> Move Right <span id="rightMovementCount">0/23 frames</span></p>
+            <div class="movement-progress" aria-live="polite" aria-label="Movement recording progress">
+                <p class="movement-row" data-stage="FRONT">Front <span>Waiting</span></p>
+                <p class="movement-row" data-stage="LEFT">Left <span>Waiting</span></p>
+                <p class="movement-row" data-stage="RIGHT">Right <span>Waiting</span></p>
+                <p class="movement-row" data-stage="UP">Up <span>Waiting</span></p>
+                <p class="movement-row" data-stage="DOWN">Down <span>Waiting</span></p>
             </div>
 
-            <div class="pose-status-list" aria-label="Capture stage status">
+            <div class="pose-status-list" aria-label="Observed face poses" hidden>
                 <span class="pose-status" data-stage="FRONT">LOOK STRAIGHT</span>
                 <span class="pose-status" data-stage="LEFT">LEFT</span>
                 <span class="pose-status" data-stage="RIGHT">RIGHT</span>
@@ -80,17 +84,17 @@
         <div class="buttons">
 
             <button id="startCamera">
-                Start Camera
+                Start Recording
             </button>
 
             <button id="stopCamera" disabled>
-                Stop Camera
+                Cancel Recording
             </button>
 
         </div>
 
         <p class="note">
-            Clear, varied frames are selected automatically while you move naturally. Images are saved privately, and your progress resumes if you return later.
+            One continuous video is recorded across the guided movements, then uploaded to private storage for processing.
         </p>
 
     </div>
