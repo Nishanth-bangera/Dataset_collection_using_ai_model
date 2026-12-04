@@ -158,9 +158,7 @@ video {
 }
 
 .capture-summary {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    display: block;
     margin: 12px 0;
     color: #344054;
     font-weight: 600;

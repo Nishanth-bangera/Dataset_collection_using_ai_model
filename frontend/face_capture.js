@@ -15,9 +15,6 @@ const progressTrack = document.querySelector('[role="progressbar"]');
 const voiceGuidance = document.getElementById("voiceGuidance");
 const cameraFacing = document.getElementById("cameraFacing");
 const studentSession = document.getElementById("studentSession");
-const stageProgress = document.getElementById("stageProgress");
-const captureCountText = document.getElementById("captureCount");
-const remainingCountText = document.getElementById("remainingCount");
 const videoStatusText = document.getElementById("videoStatus");
 const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
@@ -87,16 +84,6 @@ function setProgress() {
     progressFill.style.width = percent + "%";
     progressText.textContent = completedMovementStages.size + "/" + MOVEMENT_SEQUENCE.length + " movements verified (" + percent + "%)";
     progressTrack.setAttribute("aria-valuenow", String(percent));
-    const hasRecording = Boolean(pendingVideoBlob);
-    captureCountText.textContent = hasRecording
-        ? "Current movement: Complete"
-        : "Current movement: " + (instruction.textContent || "Ready");
-    remainingCountText.textContent = hasRecording
-        ? "Video upload: " + (submitButton.hidden ? "Submitted" : (submitButton.disabled ? "Uploading" : "Ready to submit"))
-        : "Video upload: " + (videoWorkflowRunning ? "Recording" : "Not started");
-    stageProgress.textContent = "Current Activity: " + (hasRecording
-        ? (submitButton.hidden ? "Submission complete" : "Ready to submit")
-        : (running ? "Guided video recording" : "Ready to record"));
     document.querySelectorAll(".movement-row[data-stage]").forEach(item => {
         const completed = completedMovementStages.has(item.dataset.stage);
         item.classList.toggle("is-complete", completed);
@@ -449,7 +436,7 @@ async function processFrame() {
 
 function poseMatches(stage, metrics) {
     if (!metrics || !stage) return false;
-    if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.12 && metrics.pitch >= 0.27 && metrics.pitch <= 0.46;
+    if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.18 && metrics.pitch >= 0.20 && metrics.pitch <= 0.55;
     if (stage === "LEFT") return metrics.yaw > 0.08;
     if (stage === "RIGHT") return metrics.yaw < -0.08;
     if (stage === "DOWN") return metrics.pitch > 0.42;
@@ -483,11 +470,8 @@ async function countdownFor(movement) {
 
 async function waitForVerifiedPose(stage) {
     currentMovementStage = stage;
-    let matchedFrames = 0;
     while (running && !stopWorkflow) {
-        if (!multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) matchedFrames++;
-        else matchedFrames = 0;
-        if (matchedFrames >= 3) return;
+        if (!multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) return;
         await sleep(100);
     }
     throw new Error("Recording cancelled");
