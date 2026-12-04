@@ -81,6 +81,8 @@
 
             <button id="submitVideo" class="submit-button" hidden disabled>Submit Video</button>
 
+            <button id="demoButton" class="demo-button" type="button">Demo Video</button>
+
         </div>
 
         <p class="note">
@@ -89,7 +91,82 @@
 
     </div>
 
-    <script type="module" src="face_capture.js?v=upload-progress-4"></script>
+    <div id="demoOverlay" class="demo-overlay" hidden>
+        <section class="demo-dialog" role="dialog" aria-modal="true" aria-labelledby="demoTitle">
+            <header class="demo-header">
+                <div>
+                    <p class="demo-eyebrow">CAPTURE PREVIEW</p>
+                    <h2 id="demoTitle">See how face capture works</h2>
+                </div>
+                <button id="exitDemo" class="demo-exit" type="button">Exit Demo</button>
+            </header>
+
+            <p class="demo-description">Watch the example follow each movement, then reach the submit step. This preview does not use your camera or upload a video.</p>
+
+            <div class="demo-content">
+                <div class="demo-preview" aria-label="Animated demo camera preview">
+                    <div class="demo-preview-topline"><span class="demo-live-dot"></span> DEMO PREVIEW <span class="demo-counter">ONE PERSON</span></div>
+                    <div class="demo-camera-grid" aria-hidden="true"></div>
+                    <div class="demo-face-guide" aria-hidden="true"></div>
+                    <svg id="demoDoll" class="demo-doll" viewBox="0 0 300 360" role="img" aria-label="Animated student mannequin">
+                        <defs>
+                            <linearGradient id="demoSkin" x1="0" x2="1" y1="0" y2="1">
+                                <stop offset="0" stop-color="#ffd9bd" />
+                                <stop offset="1" stop-color="#e8a883" />
+                            </linearGradient>
+                            <linearGradient id="demoShirt" x1="0" x2="1" y1="0" y2="1">
+                                <stop offset="0" stop-color="#7c9cff" />
+                                <stop offset="1" stop-color="#425bd6" />
+                            </linearGradient>
+                        </defs>
+                        <ellipse cx="150" cy="338" rx="90" ry="12" fill="#0b1730" opacity=".3" />
+                        <path d="M55 337c5-74 38-111 95-111s90 37 95 111z" fill="url(#demoShirt)" />
+                        <path d="M126 216h48v46c-13 12-35 12-48 0z" fill="url(#demoSkin)" />
+                        <g class="demo-head">
+                            <ellipse cx="150" cy="137" rx="76" ry="91" fill="url(#demoSkin)" />
+                            <path d="M76 136c-7-63 23-105 73-105 51 0 82 38 75 106-8-15-17-26-28-33-19 12-43 18-72 17-17 0-31-2-44-7z" fill="#312947" />
+                            <path d="M79 115c9-42 34-65 72-65 39 0 63 20 72 62-17-10-29-23-37-38-24 23-59 37-107 41z" fill="#403252" />
+                            <ellipse cx="73" cy="145" rx="10" ry="19" fill="#e8a883" />
+                            <ellipse cx="227" cy="145" rx="10" ry="19" fill="#e8a883" />
+                            <path d="M109 134q13-9 27 0" fill="none" stroke="#49362f" stroke-width="5" stroke-linecap="round" />
+                            <path d="M165 134q13-9 27 0" fill="none" stroke="#49362f" stroke-width="5" stroke-linecap="round" />
+                            <ellipse cx="123" cy="150" rx="5" ry="7" fill="#26364b" />
+                            <ellipse cx="178" cy="150" rx="5" ry="7" fill="#26364b" />
+                            <path d="M150 150l-7 27q7 5 14 0" fill="none" stroke="#bd8068" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+                            <path d="M132 196q18 14 36 0" fill="none" stroke="#9f4c54" stroke-width="5" stroke-linecap="round" />
+                            <circle cx="108" cy="174" r="10" fill="#ed9d91" opacity=".35" />
+                            <circle cx="192" cy="174" r="10" fill="#ed9d91" opacity=".35" />
+                        </g>
+                        <path d="M121 234l29 24 29-24" fill="none" stroke="#e7eeff" stroke-width="8" stroke-linejoin="round" />
+                    </svg>
+                    <div id="demoPoseLabel" class="demo-pose-label">Ready to begin</div>
+                </div>
+
+                <div class="demo-instructions">
+                    <p class="demo-eyebrow">STUDENT INSTRUCTION</p>
+                    <h3 id="demoInstruction" aria-live="polite">Click Start Demo</h3>
+                    <div id="demoCountdown" class="demo-countdown" aria-live="polite">—</div>
+                    <div class="demo-movements" aria-label="Demo movement sequence">
+                        <p data-demo-stage="LEFT">Left <span>Waiting</span></p>
+                        <p data-demo-stage="FRONT">Front <span>Waiting</span></p>
+                        <p data-demo-stage="RIGHT">Right <span>Waiting</span></p>
+                        <p data-demo-stage="UP">Up <span>Waiting</span></p>
+                        <p data-demo-stage="DOWN">Down <span>Waiting</span></p>
+                    </div>
+                    <div class="demo-progress-track"><div id="demoProgressFill"></div></div>
+                    <p id="demoProgressText" class="demo-progress-text">0 of 5 movements</p>
+                </div>
+            </div>
+
+            <p id="demoMessage" class="demo-message" aria-live="polite">Demo only: no camera access and no upload.</p>
+            <div class="demo-actions">
+                <button id="startDemo" type="button">Start Demo</button>
+                <button id="submitDemo" class="submit-button" type="button" hidden disabled>Submit Demo</button>
+            </div>
+        </section>
+    </div>
+
+    <script type="module" src="face_capture.js?v=demo-preview-5"></script>
 
 </body>
 </html>

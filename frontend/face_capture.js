@@ -2,6 +2,18 @@
 const startButton = document.getElementById("startCamera");
 const stopButton = document.getElementById("stopCamera");
 const submitButton = document.getElementById("submitVideo");
+const demoButton = document.getElementById("demoButton");
+const demoOverlay = document.getElementById("demoOverlay");
+const exitDemoButton = document.getElementById("exitDemo");
+const startDemoButton = document.getElementById("startDemo");
+const submitDemoButton = document.getElementById("submitDemo");
+const demoDoll = document.getElementById("demoDoll");
+const demoInstruction = document.getElementById("demoInstruction");
+const demoCountdown = document.getElementById("demoCountdown");
+const demoPoseLabel = document.getElementById("demoPoseLabel");
+const demoMessage = document.getElementById("demoMessage");
+const demoProgressFill = document.getElementById("demoProgressFill");
+const demoProgressText = document.getElementById("demoProgressText");
 const instruction = document.getElementById("instruction");
 const faceStatus = document.getElementById("faceStatus");
 const lightStatus = document.getElementById("lightStatus");
@@ -72,6 +84,14 @@ let pendingVideoUpload = null;
 let currentMovementStage = null;
 let multipleFacesPresent = false;
 let countdownActive = false;
+let demoRunToken = 0;
+const DEMO_MOVEMENTS = [
+    {name:"Left", stage:"LEFT", pose:"pose-left"},
+    {name:"Front", stage:"FRONT", pose:""},
+    {name:"Right", stage:"RIGHT", pose:"pose-right"},
+    {name:"Up", stage:"UP", pose:"pose-up"},
+    {name:"Down", stage:"DOWN", pose:"pose-down"}
+];
 
 let captureOwner = null;
 try {
@@ -619,6 +639,91 @@ async function submitVideo() {
     }
 }
 
+function resetDemo() {
+    demoDoll.classList.remove("pose-left", "pose-right", "pose-up", "pose-down");
+    document.querySelectorAll("[data-demo-stage]").forEach(row => {
+        row.classList.remove("is-active", "is-complete");
+        row.querySelector("span").textContent = "Waiting";
+    });
+    demoInstruction.textContent = "Click Start Demo";
+    demoCountdown.textContent = "—";
+    demoPoseLabel.textContent = "Ready to begin";
+    demoMessage.textContent = "Demo only: no camera access and no upload.";
+    demoMessage.classList.remove("is-success");
+    demoProgressFill.style.width = "0%";
+    demoProgressText.textContent = "0 of 5 movements";
+    startDemoButton.textContent = "Start Demo";
+    startDemoButton.disabled = false;
+    submitDemoButton.hidden = true;
+    submitDemoButton.disabled = true;
+    submitDemoButton.textContent = "Submit Demo";
+}
+
+function openDemo() {
+    demoRunToken++;
+    resetDemo();
+    demoOverlay.hidden = false;
+    document.body.style.overflow = "hidden";
+    startDemoButton.focus();
+}
+
+function closeDemo() {
+    demoRunToken++;
+    demoOverlay.hidden = true;
+    document.body.style.overflow = "";
+    demoButton.focus();
+}
+
+async function playDemo() {
+    const runToken = ++demoRunToken;
+    resetDemo();
+    startDemoButton.disabled = true;
+    for (let index = 0; index < DEMO_MOVEMENTS.length; index++) {
+        if (runToken !== demoRunToken || demoOverlay.hidden) return;
+        const movement = DEMO_MOVEMENTS[index];
+        const row = document.querySelector(`[data-demo-stage="${movement.stage}"]`);
+        document.querySelectorAll("[data-demo-stage]").forEach(item => item.classList.remove("is-active"));
+        row.classList.add("is-active");
+        demoInstruction.textContent = "Please Look " + movement.name;
+        demoPoseLabel.textContent = "Following: " + movement.name;
+        for (const tick of [3, 2, 1]) {
+            if (runToken !== demoRunToken || demoOverlay.hidden) return;
+            demoCountdown.textContent = String(tick);
+            await sleep(500);
+        }
+        demoDoll.classList.remove("pose-left", "pose-right", "pose-up", "pose-down");
+        if (movement.pose) demoDoll.classList.add(movement.pose);
+        demoPoseLabel.textContent = "Looking " + movement.name;
+        demoCountdown.textContent = "✓";
+        await sleep(700);
+        if (runToken !== demoRunToken || demoOverlay.hidden) return;
+        row.classList.remove("is-active");
+        row.classList.add("is-complete");
+        row.querySelector("span").textContent = "Done";
+        const completed = index + 1;
+        demoProgressFill.style.width = Math.round(completed / DEMO_MOVEMENTS.length * 100) + "%";
+        demoProgressText.textContent = completed + " of " + DEMO_MOVEMENTS.length + " movements";
+        await sleep(180);
+    }
+    if (runToken !== demoRunToken) return;
+    demoInstruction.textContent = "All movements complete";
+    demoPoseLabel.textContent = "Ready to submit";
+    demoMessage.textContent = "The example has completed all five movements. Click Submit Demo to preview the final step.";
+    startDemoButton.textContent = "Replay Demo";
+    startDemoButton.disabled = false;
+    submitDemoButton.hidden = false;
+    submitDemoButton.disabled = false;
+}
+
+function submitDemo() {
+    submitDemoButton.disabled = true;
+    submitDemoButton.textContent = "Demo Submitted";
+    demoInstruction.textContent = "Demo submitted successfully";
+    demoPoseLabel.textContent = "Complete";
+    demoMessage.textContent = "This was a demo only. No video was recorded or uploaded.";
+    demoMessage.classList.add("is-success");
+}
+
 async function runVideoWorkflow() {
     if (videoWorkflowRunning || !stream || !window.MediaRecorder) return;
     videoWorkflowRunning = true;
@@ -814,6 +919,13 @@ voiceGuidance.addEventListener("change", () => {
 });
 startButton.addEventListener("click", startCamera);
 submitButton.addEventListener("click", submitVideo);
+demoButton.addEventListener("click", openDemo);
+exitDemoButton.addEventListener("click", closeDemo);
+startDemoButton.addEventListener("click", playDemo);
+submitDemoButton.addEventListener("click", submitDemo);
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !demoOverlay.hidden) closeDemo();
+});
 stopButton.addEventListener("click", () => {
     stopWorkflow = true;
     running = false;

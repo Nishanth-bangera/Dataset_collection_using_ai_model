@@ -222,3 +222,258 @@ button:disabled {
     color: #777;
     font-size: 13px;
 }
+
+.demo-button {
+    color: #173b70;
+    background: #eaf0ff;
+    border: 1px solid #c7d2fe;
+}
+
+.demo-overlay {
+    position: fixed;
+    z-index: 1000;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 22px;
+    overflow-y: auto;
+    background: rgba(11, 19, 36, .72);
+    backdrop-filter: blur(7px);
+}
+
+.demo-overlay[hidden] { display: none !important; }
+
+.demo-dialog {
+    width: min(960px, 100%);
+    padding: clamp(18px, 4vw, 32px);
+    border: 1px solid #e4e9f2;
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, .28);
+    text-align: left;
+}
+
+.demo-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 18px;
+}
+
+.demo-header h2 {
+    margin: 4px 0 0;
+    color: #15294b;
+    font-size: clamp(1.4rem, 4vw, 2rem);
+}
+
+.demo-eyebrow {
+    margin: 0;
+    color: #667797;
+    font-size: .72rem;
+    font-weight: 800;
+    letter-spacing: .12em;
+}
+
+.demo-exit {
+    flex: 0 0 auto;
+    color: #344054;
+    background: #f2f4f7;
+}
+
+.demo-description {
+    max-width: 720px;
+    margin: 12px 0 22px;
+    color: #667085;
+    line-height: 1.55;
+}
+
+.demo-content {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) minmax(260px, .88fr);
+    gap: 20px;
+}
+
+.demo-preview {
+    position: relative;
+    display: flex;
+    min-height: 390px;
+    align-items: flex-end;
+    justify-content: center;
+    overflow: hidden;
+    border-radius: 16px;
+    background: radial-gradient(ellipse at 50% 40%, #24385d 0, #101b32 56%, #0a1224 100%);
+}
+
+.demo-preview-topline {
+    position: absolute;
+    z-index: 2;
+    top: 15px;
+    left: 16px;
+    right: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #e7edfb;
+    font-size: .68rem;
+    font-weight: 800;
+    letter-spacing: .09em;
+}
+
+.demo-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #60d394;
+    box-shadow: 0 0 12px rgba(96, 211, 148, .8);
+}
+
+.demo-counter {
+    margin-left: auto;
+    padding: 5px 8px;
+    border: 1px solid rgba(255,255,255,.2);
+    border-radius: 999px;
+    color: #cad5eb;
+    font-size: .6rem;
+}
+
+.demo-camera-grid {
+    position: absolute;
+    inset: 0;
+    opacity: .2;
+    background-image: linear-gradient(rgba(255,255,255,.12) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.12) 1px, transparent 1px);
+    background-size: 34px 34px;
+    mask-image: linear-gradient(transparent, black 20%, black 85%, transparent);
+}
+
+.demo-face-guide {
+    position: absolute;
+    top: 48px;
+    bottom: 36px;
+    width: 55%;
+    max-width: 250px;
+    border: 1px dashed rgba(210, 225, 255, .45);
+    border-radius: 48% 48% 44% 44%;
+}
+
+.demo-doll {
+    position: relative;
+    z-index: 1;
+    width: min(76%, 300px);
+    height: 335px;
+    overflow: visible;
+    filter: drop-shadow(0 10px 25px rgba(0,0,0,.25));
+}
+
+.demo-head {
+    transform-box: fill-box;
+    transform-origin: center;
+    transition: transform .7s cubic-bezier(.2,.8,.2,1);
+}
+
+.demo-doll.pose-left .demo-head { transform: perspective(500px) rotateY(-27deg) rotateZ(-3deg) translateX(-5px); }
+.demo-doll.pose-right .demo-head { transform: perspective(500px) rotateY(27deg) rotateZ(3deg) translateX(5px); }
+.demo-doll.pose-up .demo-head { transform: perspective(500px) rotateX(-18deg) translateY(-5px); }
+.demo-doll.pose-down .demo-head { transform: perspective(500px) rotateX(22deg) translateY(7px); }
+
+.demo-pose-label {
+    position: absolute;
+    z-index: 2;
+    bottom: 15px;
+    left: 50%;
+    padding: 7px 13px;
+    transform: translateX(-50%);
+    border: 1px solid rgba(255,255,255,.2);
+    border-radius: 999px;
+    color: white;
+    background: rgba(11,19,36,.55);
+    font-size: .75rem;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.demo-instructions {
+    padding: 20px;
+    border: 1px solid #e3eaf5;
+    border-radius: 16px;
+    background: #f7f9fc;
+}
+
+.demo-instructions h3 {
+    min-height: 50px;
+    margin: 8px 0 4px;
+    color: #173b70;
+    font-size: clamp(1.1rem, 3vw, 1.45rem);
+}
+
+.demo-countdown {
+    display: grid;
+    width: 58px;
+    height: 58px;
+    place-items: center;
+    margin: 10px 0 16px;
+    border: 2px solid #c7d2fe;
+    border-radius: 50%;
+    color: #3448a5;
+    background: white;
+    font-size: 1.5rem;
+    font-weight: 800;
+}
+
+.demo-movements { display: grid; gap: 7px; }
+.demo-movements p {
+    display: flex;
+    justify-content: space-between;
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid #e1e6ef;
+    border-radius: 8px;
+    color: #475467;
+    background: #fff;
+    font-size: .85rem;
+    font-weight: 700;
+}
+.demo-movements p span { color: #98a2b3; font-weight: 600; }
+.demo-movements p.is-active { border-color: #8094f8; color: #3448a5; background: #eef1ff; }
+.demo-movements p.is-complete { border-color: #8ad5ae; color: #087443; background: #ecfdf3; }
+.demo-movements p.is-complete span { color: #087443; }
+
+.demo-progress-track {
+    height: 8px;
+    margin-top: 16px;
+    overflow: hidden;
+    border-radius: 99px;
+    background: #e2e8f0;
+}
+.demo-progress-track > div {
+    width: 0;
+    height: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, #6478ee, #35ad78);
+    transition: width .35s ease;
+}
+.demo-progress-text { margin: 7px 0 0; color: #667085; font-size: .78rem; text-align: right; }
+
+.demo-message {
+    margin: 18px 0 0;
+    padding: 11px 13px;
+    border-radius: 9px;
+    color: #344054;
+    background: #eef2f7;
+    font-size: .88rem;
+}
+.demo-message.is-success { color: #087443; background: #ecfdf3; }
+
+.demo-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+
+@media (max-width: 720px) {
+    .demo-overlay { padding: 10px; align-items: start; }
+    .demo-dialog { border-radius: 15px; }
+    .demo-content { grid-template-columns: 1fr; }
+    .demo-preview { min-height: 320px; }
+    .demo-doll { height: 280px; }
+    .demo-instructions { padding: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .demo-head, .demo-progress-track > div { transition: none; }
+}
