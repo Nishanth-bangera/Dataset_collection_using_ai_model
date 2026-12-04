@@ -59,7 +59,7 @@ let identityRetryAfter = 0;
 let latestPoseMetrics = null;
 let videoWorkflowStarted = false;
 let videoWorkflowRunning = false;
-let faceRegistrationComplete = false;
+let videoAlreadySubmitted = false;
 let registrationStatusVerified = false;
 let mediaRecorder = null;
 let recordedChunks = [];
@@ -603,8 +603,8 @@ async function startCamera() {
         showError(new Error("Please wait while registration status is checked."));
         return;
     }
-    if (faceRegistrationComplete) {
-        showError(new Error("Face data has already been submitted. Camera capture is disabled for this student."));
+    if (videoAlreadySubmitted) {
+        showError(new Error("This student has already submitted a video. Camera capture is disabled."));
         startButton.disabled = true;
         return;
     }
@@ -685,17 +685,17 @@ function initialize() {
     void ensureFaceModel().catch(error => console.warn("Face model preload failed; it will retry when the camera starts.", error));
     setProgress();
     startButton.disabled = true;
-    cameraMessage.textContent = "Checking the student's registration and face data...";
+    cameraMessage.textContent = "Checking this student's previous video submission...";
     apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/registration-status", {
         method:"POST",
         headers:{"Content-Type":"application/json"},
         body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile})
     }).then(status => {
         registrationStatusVerified = true;
-        faceRegistrationComplete = Boolean(status.complete);
-        if (faceRegistrationComplete) {
-            cameraMessage.textContent = "Face data has already been submitted. Camera capture is disabled.";
-            setInstruction("Face registration is already complete.");
+        videoAlreadySubmitted = Boolean(status.video_submitted);
+        if (videoAlreadySubmitted) {
+            cameraMessage.textContent = "A video has already been submitted for this student. Camera capture is disabled.";
+            setInstruction("Video submission is already complete.");
             startButton.disabled = true;
         } else {
             cameraMessage.textContent = "Registration verified. Ready to record the guided movement video.";

@@ -438,15 +438,24 @@ def face_capture_status(usn: str, request: CaptureOwnerRequest):
 
 @app.post("/face-capture/{usn}/registration-status")
 def face_registration_status(usn: str, request: CaptureOwnerRequest):
-    """Fast ownership and completion check used to gate the camera button."""
+    """Fast ownership and prior-video check used to gate the camera button."""
     usn = _normalized_usn(usn)
-    student = _capture_owner(usn, request.email, request.mobile)
-    count = min(int(student.get("face_capture_count") or 0), IMAGE_COUNT)
+    _capture_owner(usn, request.email, request.mobile)
+    folder = f"raw_videos/original_recordings/{_storage_folder(usn)}"
+    try:
+        files = get_supabase().storage.from_(STORAGE_BUCKET).list(folder) or []
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Could not check this student's video submission") from error
+    video_names = [
+        item.get("name", "") for item in files
+        if item.get("name", "").lower().endswith((".webm", ".mp4"))
+    ]
+    submitted = bool(video_names)
     return {
         "usn": usn,
-        "image_count": count,
-        "complete": count == IMAGE_COUNT,
-        "registration_status": "COMPLETED" if count == IMAGE_COUNT else "IN_PROGRESS" if count else "PENDING",
+        "video_submitted": submitted,
+        "video_count": len(video_names),
+        "complete": submitted,
     }
 
 
@@ -488,9 +497,14 @@ def verify_capture_identity(usn: str, request: CaptureIdentityRequest):
 def create_video_session(usn: str, request: VideoSessionRequest):
     """Create metadata and a one-time private Storage upload URL for one recording."""
     usn = _normalized_usn(usn)
-    student = _capture_owner(usn, request.email, request.mobile)
-    if int(student.get("face_capture_count") or 0) >= IMAGE_COUNT:
-        raise HTTPException(status_code=409, detail="Face registration is already complete; video capture is disabled")
+    _capture_owner(usn, request.email, request.mobile)
+    folder = f"raw_videos/original_recordings/{_storage_folder(usn)}"
+    try:
+        existing_videos = get_supabase().storage.from_(STORAGE_BUCKET).list(folder) or []
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Could not check this student's video submission") from error
+    if any(item.get("name", "").lower().endswith((".webm", ".mp4")) for item in existing_videos):
+        raise HTTPException(status_code=409, detail="This student has already submitted a video")
     if not re.fullmatch(r"[a-f0-9-]{32,36}", request.session_id):
         raise HTTPException(status_code=400, detail="Invalid recording session ID")
     if request.filename not in {request.session_id + ".webm", request.session_id + ".mp4"}:
@@ -521,9 +535,21 @@ def complete_video_session(usn: str, request: VideoCompleteRequest):
         raise HTTPException(status_code=404, detail="Recording session not found")
     path = rows[0]["raw_video_path"]
     try:
-        files = db.storage.from_(STORAGE_BUCKET).list("/".join(path.split("/")[:-1])) or []
+        folder = "/".join(path.split("/")[:-1])
+        files = db.storage.from_(STORAGE_BUCKET).list(folder) or []
         if not any(item.get("name") == path.split("/")[-1] for item in files):
             raise HTTPException(status_code=400, detail="Original video is not present in private storage")
+        if any(
+            item.get("name", "") != path.split("/")[-1]
+            and item.get("name", "").lower().endswith((".webm", ".mp4"))
+            for item in files
+        ):
+            db.storage.from_(STORAGE_BUCKET).remove([path])
+            db.table("video_sessions").update({
+                "processing_status": "failed",
+                "error_message": "Another original video has already been submitted for this student",
+            }).eq("session_id", request.session_id).eq("usn", usn).execute()
+            raise HTTPException(status_code=409, detail="This student has already submitted a video")
         db.table("video_sessions").update({
             "processing_status": "uploaded", "movement_manifest": request.manifest,
         }).eq("session_id", request.session_id).eq("usn", usn).execute()
