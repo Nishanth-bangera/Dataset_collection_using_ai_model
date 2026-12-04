@@ -42,6 +42,7 @@ let capturePreparing = false;
 let count = 0;
 let savedNames = new Set();
 let browserSupabasePromise = null;
+let browserSupabaseConfigPromise = null;
 let lastSpokenText = "";
 let lastSpokenAt = 0;
 let voiceQueue = [];
@@ -67,6 +68,7 @@ let stopWorkflow = false;
 const completedMovementStages = new Set();
 let pendingVideoBlob = null;
 let pendingManifest = null;
+let pendingVideoUpload = null;
 let currentMovementStage = null;
 let multipleFacesPresent = false;
 let countdownActive = false;
@@ -159,10 +161,20 @@ async function refreshCaptureStatus() {
     return status;
 }
 
+async function getBrowserSupabaseConfig() {
+    if (!browserSupabaseConfigPromise) {
+        browserSupabaseConfigPromise = apiJson("/public-config").catch(error => {
+            browserSupabaseConfigPromise = null;
+            throw error;
+        });
+    }
+    return browserSupabaseConfigPromise;
+}
+
 async function getBrowserSupabaseClient() {
     if (!browserSupabasePromise) {
         browserSupabasePromise = (async () => {
-            const config = await apiJson("/public-config");
+            const config = await getBrowserSupabaseConfig();
             const {createClient} = await import("https://esm.sh/@supabase/supabase-js@2");
             return createClient(config.supabase_url, config.supabase_publishable_key);
         })();
@@ -480,35 +492,118 @@ async function waitForVerifiedPose(stage) {
     throw new Error("Recording cancelled");
 }
 
-async function uploadCompletedVideo(blob, manifest) {
-    if (!captureOwner) throw new Error("Student registration is missing.");
-    const sessionId = crypto.randomUUID();
-    const extension = blob.type.startsWith("video/mp4") ? ".mp4" : ".webm";
-    const filename = sessionId + extension;
-    const credentials = {email:captureOwner.email, mobile:captureOwner.mobile};
-    const signed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session", {
-        method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({...credentials, session_id:sessionId, filename})
+async function uploadLargeVideoWithTus(signed, filename, blob, onProgress) {
+    const config = await getBrowserSupabaseConfig();
+    const supabaseUrl = new URL(config.supabase_url);
+    const storageHost = supabaseUrl.hostname.endsWith(".supabase.co")
+        ? `https://${supabaseUrl.hostname.split(".")[0]}.storage.supabase.co`
+        : supabaseUrl.origin;
+    const {Upload} = await import("https://esm.sh/tus-js-client@4");
+    const file = new File([blob], filename, {type:blob.type.split(";")[0]});
+    await new Promise((resolve, reject) => {
+        const upload = new Upload(file, {
+            endpoint:storageHost + "/storage/v1/upload/resumable",
+            retryDelays:[0, 1000, 3000, 5000, 10000],
+            headers:{"x-signature":signed.token, "apikey":config.supabase_publishable_key},
+            metadata:{
+                bucketName:signed.bucket,
+                objectName:signed.path,
+                contentType:blob.type.split(";")[0],
+                cacheControl:"3600"
+            },
+            chunkSize:6 * 1024 * 1024,
+            uploadDataDuringCreation:true,
+            removeFingerprintOnSuccess:true,
+            onError:reject,
+            onProgress:(uploaded, total) => onProgress(uploaded, total),
+            onSuccess:resolve
+        });
+        upload.findPreviousUploads().then(previous => {
+            if (previous.length) upload.resumeFromPreviousUpload(previous[0]);
+            upload.start();
+        }).catch(reject);
     });
-    const supabase = await getBrowserSupabaseClient();
-    const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
-        signed.path, signed.token, new File([blob], filename, {type:blob.type.split(";")[0]}),
-        {contentType:blob.type.split(";")[0], upsert:false}
+}
+
+async function uploadSmallVideoWithProgress(signed, filename, blob, onProgress) {
+    const config = await getBrowserSupabaseConfig();
+    const encodedPath = signed.path.split("/").map(encodeURIComponent).join("/");
+    const uploadUrl = new URL(
+        `${config.supabase_url}/storage/v1/object/upload/sign/${encodeURIComponent(signed.bucket)}/${encodedPath}`
     );
-    if (error) throw new Error("Video upload failed: " + error.message);
-    return await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/complete", {
+    uploadUrl.searchParams.set("token", signed.token);
+    await new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open("PUT", uploadUrl.toString());
+        request.setRequestHeader("apikey", config.supabase_publishable_key);
+        request.setRequestHeader("Content-Type", blob.type.split(";")[0]);
+        request.upload.onprogress = event => {
+            if (event.lengthComputable) onProgress(event.loaded, event.total);
+        };
+        request.onerror = () => reject(new Error("Network error while uploading the video."));
+        request.onabort = () => reject(new Error("Video upload was interrupted."));
+        request.onload = () => {
+            if (request.status >= 200 && request.status < 300) resolve();
+            else {
+                let detail = "Storage rejected the video upload (" + request.status + ").";
+                try {
+                    const body = JSON.parse(request.responseText);
+                    detail = body.message || body.error || detail;
+                } catch { /* Use the HTTP status when Storage returns plain text. */ }
+                reject(new Error(detail));
+            }
+        };
+        request.send(new File([blob], filename, {type:blob.type.split(";")[0]}));
+    });
+}
+
+async function uploadCompletedVideo(blob, manifest, onProgress, onConfirming) {
+    if (!captureOwner) throw new Error("Student registration is missing.");
+    const credentials = {email:captureOwner.email, mobile:captureOwner.mobile};
+    if (!pendingVideoUpload || pendingVideoUpload.blob !== blob) {
+        const sessionId = crypto.randomUUID();
+        const extension = blob.type.startsWith("video/mp4") ? ".mp4" : ".webm";
+        const filename = sessionId + extension;
+        const signed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session", {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({...credentials, session_id:sessionId, filename})
+        });
+        pendingVideoUpload = {blob, sessionId, filename, signed, uploaded:false};
+    }
+    const {sessionId, filename, signed} = pendingVideoUpload;
+    if (!pendingVideoUpload.uploaded) {
+        if (blob.size > 6 * 1024 * 1024) {
+            await uploadLargeVideoWithTus(signed, filename, blob, onProgress);
+        } else {
+            await uploadSmallVideoWithProgress(signed, filename, blob, onProgress);
+        }
+        pendingVideoUpload.uploaded = true;
+    }
+    onConfirming();
+    const result = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/complete", {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({...credentials, session_id:sessionId, manifest})
     });
+    pendingVideoUpload = null;
+    return result;
 }
 
 async function submitVideo() {
     if (!pendingVideoBlob || !pendingManifest || submitButton.disabled) return;
     submitButton.disabled = true;
-    videoStatusText.textContent = "Uploading original recording?";
-    cameraMessage.textContent = "Uploading video to private storage?";
+    const megabytes = value => (value / (1024 * 1024)).toFixed(1);
+    const onProgress = (uploaded, size) => {
+        const percent = size ? Math.min(100, Math.round(uploaded / size * 100)) : 0;
+        videoStatusText.textContent = `Uploading original video: ${percent}% (${megabytes(uploaded)} / ${megabytes(size)} MB)`;
+        cameraMessage.textContent = "Uploading video to private storage...";
+    };
+    videoStatusText.textContent = `Preparing ${megabytes(pendingVideoBlob.size)} MB video upload...`;
+    cameraMessage.textContent = "Preparing secure video upload...";
     try {
-        const result = await uploadCompletedVideo(pendingVideoBlob, pendingManifest);
+        await uploadCompletedVideo(pendingVideoBlob, pendingManifest, onProgress, () => {
+            videoStatusText.textContent = "Upload complete. Confirming private storage...";
+            cameraMessage.textContent = "Confirming the original video in private storage...";
+        });
         videoStatusText.textContent = "Upload succeeded";
         cameraMessage.textContent = "Your video has been submitted successfully!";
         setInstruction("Your video has been submitted successfully!");
@@ -535,7 +630,11 @@ async function runVideoWorkflow() {
     const startedAt = performance.now();
     const manifest = [];
     try {
-        mediaRecorder = new MediaRecorder(stream, {mimeType});
+        try {
+            mediaRecorder = new MediaRecorder(stream, {mimeType, videoBitsPerSecond:1200000});
+        } catch {
+            mediaRecorder = new MediaRecorder(stream, {mimeType});
+        }
         mediaRecorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
         mediaRecorder.start(1000);
         mediaRecorder.pause();
