@@ -47,17 +47,13 @@ form.addEventListener("submit", async function(event) {
 
         const result = await readApiResponse(response);
 
-        if (result.dataset_completed) {
-            message.textContent = "Your registration and face data have already been completed successfully. You cannot register again.";
-            message.style.color = "green";
-            return;
-        }
-
         localStorage.setItem("registeredUSN", result.student);
-        sessionStorage.setItem("faceCaptureOwner", JSON.stringify({ name: studentData.name, email: studentData.email, mobile: studentData.mobile }));
-        message.textContent = result.existing_student
-            ? `Your registration details are already available, but your face registration is incomplete. Please continue your face capture. Saved images: ${result.image_count}/45. Opening face capture...`
-            : "Registration successful. Opening face capture...";
+        sessionStorage.setItem("faceCaptureOwner", JSON.stringify({
+            name: result.name || studentData.name,
+            email: result.email || studentData.email,
+            mobile: result.mobile || studentData.mobile
+        }));
+        message.textContent = "Registration details confirmed. Opening face capture...";
         message.style.color = "green";
         window.location.assign("face_capture.html");
 

@@ -1,6 +1,4 @@
-﻿import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-
-const video = document.getElementById("video");
+﻿const video = document.getElementById("video");
 const startButton = document.getElementById("startCamera");
 const stopButton = document.getElementById("stopCamera");
 const submitButton = document.getElementById("submitVideo");
@@ -61,6 +59,8 @@ let identityRetryAfter = 0;
 let latestPoseMetrics = null;
 let videoWorkflowStarted = false;
 let videoWorkflowRunning = false;
+let faceRegistrationComplete = false;
+let registrationStatusVerified = false;
 let mediaRecorder = null;
 let recordedChunks = [];
 let stopWorkflow = false;
@@ -262,6 +262,9 @@ function queueCurrentFrame(metrics, fingerprint) {
 }
 
 async function loadFaceModel() {
+    const {FaceLandmarker, FilesetResolver} = await import(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14"
+    );
     const vision = await FilesetResolver.forVisionTasks(
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
     );
@@ -596,6 +599,15 @@ function stopCameraTracks() {
 
 async function startCamera() {
     if (running || videoWorkflowStarted) return;
+    if (!registrationStatusVerified) {
+        showError(new Error("Please wait while registration status is checked."));
+        return;
+    }
+    if (faceRegistrationComplete) {
+        showError(new Error("Face data has already been submitted. Camera capture is disabled for this student."));
+        startButton.disabled = true;
+        return;
+    }
     if (!captureOwner || !captureOwner.email || !captureOwner.mobile) {
         showError(new Error("Return to registration and submit the student's details before starting face capture."));
         return;
@@ -672,8 +684,29 @@ function initialize() {
     studentSession.textContent = "Student: " + (captureOwner.name || "Registered student") + " — USN: " + registeredUSN;
     void ensureFaceModel().catch(error => console.warn("Face model preload failed; it will retry when the camera starts.", error));
     setProgress();
-    cameraMessage.textContent = "Ready to record the guided movement video.";
-    startButton.disabled = false;
+    startButton.disabled = true;
+    cameraMessage.textContent = "Checking the student's registration and face data...";
+    apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/registration-status", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile})
+    }).then(status => {
+        registrationStatusVerified = true;
+        faceRegistrationComplete = Boolean(status.complete);
+        if (faceRegistrationComplete) {
+            cameraMessage.textContent = "Face data has already been submitted. Camera capture is disabled.";
+            setInstruction("Face registration is already complete.");
+            startButton.disabled = true;
+        } else {
+            cameraMessage.textContent = "Registration verified. Ready to record the guided movement video.";
+            setInstruction("Click Start Camera");
+            startButton.disabled = false;
+        }
+    }).catch(error => {
+        cameraMessage.textContent = error.message || "Could not verify the student's registration.";
+        setInstruction(cameraMessage.textContent);
+        startButton.disabled = true;
+    });
 }
 
 voiceGuidance.addEventListener("change", () => {

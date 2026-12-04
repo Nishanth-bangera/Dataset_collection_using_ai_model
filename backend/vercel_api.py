@@ -258,9 +258,10 @@ def _record_capture_progress(usn: str, stored: set[str]) -> int:
 
 
 def _student_result(student: dict, *, existing: bool) -> dict:
-    stored_valid = _verified_stored_images(student["usn"], student)
-    count = _record_capture_progress(student["usn"], stored_valid)
-    missing = EXPECTED_FILENAMES - stored_valid
+    # Keep registration responsive. The capture page performs the authoritative
+    # Storage reconciliation after it opens; registration only needs the
+    # already-confirmed database count to decide whether capture is complete.
+    count = min(int(student.get("face_capture_count") or 0), IMAGE_COUNT)
     return {
         "student": student["usn"],
         "name": student["name"],
@@ -270,7 +271,7 @@ def _student_result(student: dict, *, existing: bool) -> dict:
         "dataset_completed": count == IMAGE_COUNT,
         "image_count": count,
         "registration_status": "COMPLETED" if count == IMAGE_COUNT else ("IN_PROGRESS" if count else "PENDING"),
-        "missing_images": sorted(missing),
+        "missing_images": sorted(EXPECTED_FILENAMES - {f"image_{index:03d}.jpg" for index in range(1, count + 1)}),
     }
 
 
@@ -347,11 +348,7 @@ def register_student(student: Student):
         )
         if not same_person:
             raise HTTPException(status_code=409, detail="These details do not match the existing USN")
-        try:
-            _ensure_student_details(existing)
-            return _student_result(existing, existing=True)
-        except Exception as error:
-            raise HTTPException(status_code=503, detail="Your registration exists, but its details file could not be checked") from error
+        return _student_result(existing, existing=True)
 
     try:
         db.table("students").insert(
@@ -364,23 +361,13 @@ def register_student(student: Student):
             if existing and existing["name"].strip().casefold() == name.casefold() \
                     and existing["email"].strip().casefold() == email.casefold() \
                     and existing["mobile"].strip() == mobile:
-                _ensure_student_details(existing)
                 return _student_result(existing, existing=True)
             raise HTTPException(status_code=409, detail="USN, email or mobile number is already registered") from error
         raise HTTPException(status_code=500, detail="Student registration could not be completed") from error
 
-    try:
-        _ensure_student_details({"name": name, "usn": usn, "email": email, "mobile": mobile})
-    except Exception as error:
-        raise HTTPException(
-            status_code=503,
-            detail="Registration is saved. Please submit the same details again to retry its details file",
-        ) from error
-
-    # A newly inserted student cannot yet have verified captures. Avoid the
-    # Storage listing and progress update here; those remote round trips were
-    # delaying the transition to the camera page. The capture page will fetch
-    # the authoritative status when it opens.
+    # Avoid a Storage round trip here so the browser can move to capture as soon
+    # as the student row is saved. Storage metadata is created after dataset
+    # upload, when it is actually needed for processing.
     return {
         "student": usn,
         "name": name,
@@ -449,6 +436,20 @@ def face_capture_status(usn: str, request: CaptureOwnerRequest):
     }
 
 
+@app.post("/face-capture/{usn}/registration-status")
+def face_registration_status(usn: str, request: CaptureOwnerRequest):
+    """Fast ownership and completion check used to gate the camera button."""
+    usn = _normalized_usn(usn)
+    student = _capture_owner(usn, request.email, request.mobile)
+    count = min(int(student.get("face_capture_count") or 0), IMAGE_COUNT)
+    return {
+        "usn": usn,
+        "image_count": count,
+        "complete": count == IMAGE_COUNT,
+        "registration_status": "COMPLETED" if count == IMAGE_COUNT else "IN_PROGRESS" if count else "PENDING",
+    }
+
+
 @app.post("/face-capture/{usn}/verify-identity")
 def verify_capture_identity(usn: str, request: CaptureIdentityRequest):
     """Proxy a frame to the private recognition service; credentials stay server-side."""
@@ -487,7 +488,9 @@ def verify_capture_identity(usn: str, request: CaptureIdentityRequest):
 def create_video_session(usn: str, request: VideoSessionRequest):
     """Create metadata and a one-time private Storage upload URL for one recording."""
     usn = _normalized_usn(usn)
-    _capture_owner(usn, request.email, request.mobile)
+    student = _capture_owner(usn, request.email, request.mobile)
+    if int(student.get("face_capture_count") or 0) >= IMAGE_COUNT:
+        raise HTTPException(status_code=409, detail="Face registration is already complete; video capture is disabled")
     if not re.fullmatch(r"[a-f0-9-]{32,36}", request.session_id):
         raise HTTPException(status_code=400, detail="Invalid recording session ID")
     if request.filename not in {request.session_id + ".webm", request.session_id + ".mp4"}:
@@ -618,7 +621,8 @@ def complete_dataset_upload(usn: str):
     usn = _normalized_usn(usn)
     db = get_supabase()
     try:
-        if not _student_exists(usn):
+        student = _get_student(usn)
+        if not student:
             raise HTTPException(status_code=404, detail="Student is not registered")
         stored_names = _stored_images(usn)
         missing_names = EXPECTED_FILENAMES - stored_names
@@ -630,6 +634,7 @@ def complete_dataset_upload(usn: str):
         for filename in sorted(EXPECTED_FILENAMES):
             _validate_stored_image(usn, filename)
         _record_capture_progress(usn, stored_names & EXPECTED_FILENAMES)
+        _ensure_student_details(student)
     except HTTPException:
         raise
     except APIError as error:
