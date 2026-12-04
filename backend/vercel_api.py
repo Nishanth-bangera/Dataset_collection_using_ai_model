@@ -510,8 +510,8 @@ def create_video_session(usn: str, request: VideoSessionRequest):
 def complete_video_session(usn: str, request: VideoCompleteRequest):
     usn = _normalized_usn(usn)
     _capture_owner(usn, request.email, request.mobile)
-    if [item.get("movement") for item in request.manifest] != ["Front", "Left", "Right", "Down", "Up"]:
-        raise HTTPException(status_code=400, detail="The movement manifest must be Front, Left, Right, Down, Up")
+    if [item.get("movement") for item in request.manifest] != ["Left", "Front", "Right", "Up", "Down"]:
+        raise HTTPException(status_code=400, detail="The movement manifest must be Left, Front, Right, Up, Down")
     db = get_supabase()
     rows = db.table("video_sessions").select("raw_video_path,processing_status").eq("session_id", request.session_id).eq("usn", usn).limit(1).execute().data or []
     if not rows:

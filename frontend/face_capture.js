@@ -23,11 +23,11 @@ const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpp
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
 const IMAGE_LIMIT = 45; // legacy registration status display only
 const MOVEMENT_SEQUENCE = [
-    {name:"Front", stage:"FRONT", instruction:"Please Look Front"},
     {name:"Left", stage:"LEFT", instruction:"Please Look Left"},
+    {name:"Front", stage:"FRONT", instruction:"Please Look Front"},
     {name:"Right", stage:"RIGHT", instruction:"Please Look Right"},
-    {name:"Down", stage:"DOWN", instruction:"Please Look Down"},
-    {name:"Up", stage:"UP", instruction:"Please Look Up"}
+    {name:"Up", stage:"UP", instruction:"Please Look Up"},
+    {name:"Down", stage:"DOWN", instruction:"Please Look Down"}
 ];
 const fingerprintCanvas = document.createElement("canvas");
 fingerprintCanvas.width = 8;
