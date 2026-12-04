@@ -57,9 +57,7 @@ let lastCaptureAt = 0;
 let retryAfter = 0;
 let lastQualityCheckAt = 0;
 let lastDetectionAt = 0;
-let observedPoses = new Set();
 let latestQualityGood = false;
-let faceWidthBaseline = null;
 let identityVerifiedAt = 0;
 let identityVerificationRunning = false;
 let identityRetryAfter = 0;
@@ -89,9 +87,16 @@ function setProgress() {
     progressFill.style.width = percent + "%";
     progressText.textContent = completedMovementStages.size + "/" + MOVEMENT_SEQUENCE.length + " movements verified (" + percent + "%)";
     progressTrack.setAttribute("aria-valuenow", String(percent));
-    captureCountText.textContent = "Current movement: " + (instruction.textContent || "Ready");
-    remainingCountText.textContent = "Video upload: " + (videoWorkflowRunning ? "Recording" : "Not started");
-    stageProgress.textContent = "Current Activity: " + (running ? "Guided video recording" : "Ready to record");
+    const hasRecording = Boolean(pendingVideoBlob);
+    captureCountText.textContent = hasRecording
+        ? "Current movement: Complete"
+        : "Current movement: " + (instruction.textContent || "Ready");
+    remainingCountText.textContent = hasRecording
+        ? "Video upload: " + (submitButton.hidden ? "Submitted" : (submitButton.disabled ? "Uploading" : "Ready to submit"))
+        : "Video upload: " + (videoWorkflowRunning ? "Recording" : "Not started");
+    stageProgress.textContent = "Current Activity: " + (hasRecording
+        ? (submitButton.hidden ? "Submission complete" : "Ready to submit")
+        : (running ? "Guided video recording" : "Ready to record"));
     document.querySelectorAll(".movement-row[data-stage]").forEach(item => {
         const completed = completedMovementStages.has(item.dataset.stage);
         item.classList.toggle("is-complete", completed);
@@ -318,18 +323,6 @@ function getPoseMetrics(landmarks) {
     };
 }
 
-function observePose(metrics) {
-    const previousCount = observedPoses.size;
-    if (metrics.yaw < -0.10) observedPoses.add("RIGHT");
-    else if (metrics.yaw > 0.10) observedPoses.add("LEFT");
-    else observedPoses.add("FRONT");
-    if (metrics.pitch < 0.32) observedPoses.add("UP");
-    if (metrics.pitch > 0.41) observedPoses.add("DOWN");
-    if (faceWidthBaseline === null) faceWidthBaseline = metrics.width;
-    if (metrics.width > faceWidthBaseline * 1.08 || metrics.width < faceWidthBaseline * 0.92) observedPoses.add("DEPTH");
-    if (observedPoses.size !== previousCount) setProgress();
-}
-
 function poseDiversity(previous, next) {
     if (!previous) return Infinity;
     const yaw = Math.abs(next.yaw - previous.yaw);
@@ -442,7 +435,6 @@ async function processFrame() {
         faceStatus.textContent = "Face Detection: Detected";
         const metrics = getPoseMetrics(faces[0]);
         latestPoseMetrics = metrics;
-        observePose(metrics);
         if (now - lastQualityCheckAt > 350) {
             lastQualityCheckAt = now;
             latestQualityGood = qualityChecks(metrics, video);
@@ -536,10 +528,12 @@ async function submitVideo() {
         submitButton.hidden = true;
         startButton.disabled = true;
         stopButton.disabled = true;
+        setProgress();
     } catch (error) {
         videoStatusText.textContent = "Upload failed: " + (error.message || "Unknown error");
         cameraMessage.textContent = "Upload failed. Your recording is retained; click Submit Video to retry.";
         submitButton.disabled = false;
+        setProgress();
     }
 }
 
@@ -584,6 +578,7 @@ async function runVideoWorkflow() {
         setInstruction("Recording complete. Click Submit Video.");
         submitButton.hidden = false;
         submitButton.disabled = false;
+        setProgress();
         startButton.disabled = true;
         stopButton.disabled = true;
     } catch (error) {
