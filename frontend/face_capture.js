@@ -447,7 +447,8 @@ async function processFrame() {
             lastQualityCheckAt = now;
             latestQualityGood = qualityChecks(metrics, video);
         }
-        syncRecorderState(latestQualityGood && poseMatches(currentMovementStage, metrics));
+        // Lighting and blur remain informational; pose and one face control recording.
+        syncRecorderState(poseMatches(currentMovementStage, metrics));
         if (videoWorkflowStarted && !videoWorkflowRunning) void runVideoWorkflow();
     } finally {
         processingFrame = false;
@@ -456,17 +457,17 @@ async function processFrame() {
 
 function poseMatches(stage, metrics) {
     if (!metrics || !stage) return false;
-    if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.09 && metrics.pitch >= 0.30 && metrics.pitch <= 0.43;
-    if (stage === "LEFT") return metrics.yaw > 0.10;
-    if (stage === "RIGHT") return metrics.yaw < -0.10;
-    if (stage === "DOWN") return metrics.pitch > 0.44;
-    if (stage === "UP") return metrics.pitch < 0.29;
+    if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.12 && metrics.pitch >= 0.27 && metrics.pitch <= 0.46;
+    if (stage === "LEFT") return metrics.yaw > 0.08;
+    if (stage === "RIGHT") return metrics.yaw < -0.08;
+    if (stage === "DOWN") return metrics.pitch > 0.42;
+    if (stage === "UP") return metrics.pitch < 0.31;
     return false;
 }
 
 function syncRecorderState(validPose) {
     if (!mediaRecorder || mediaRecorder.state === "inactive" || !videoWorkflowRunning) return;
-    const shouldRecord = validPose && !multipleFacesPresent && !countdownActive;
+    const shouldRecord = validPose && !multipleFacesPresent;
     try {
         if (shouldRecord && mediaRecorder.state === "paused") mediaRecorder.resume();
         else if (!shouldRecord && mediaRecorder.state === "recording") mediaRecorder.pause();
@@ -477,45 +478,27 @@ function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 async function countdownFor(movement) {
     currentMovementStage = movement.stage;
-    countdownActive = true;
+    countdownActive = false;
     instruction.textContent = movement.instruction;
     speak(movement.instruction, true);
-    let validSince = 0;
-    while (running && !stopWorkflow) {
-        const valid = !multipleFacesPresent && latestQualityGood && poseMatches(movement.stage, latestPoseMetrics);
-        if (valid) {
-            if (!validSince) validSince = performance.now();
-            if (performance.now() - validSince >= 500) break;
-        } else validSince = 0;
-        await sleep(100);
-    }
-    if (stopWorkflow || !running) throw new Error("Recording cancelled");
-    countdownActive = false;
-    syncRecorderState(true);
     for (const tick of [3, 2, 1]) {
+        if (stopWorkflow || !running) throw new Error("Recording cancelled");
         instruction.textContent = movement.instruction + " ? " + tick;
-        const until = performance.now() + 1000;
-        while (performance.now() < until) {
-            const valid = !multipleFacesPresent && latestQualityGood && poseMatches(movement.stage, latestPoseMetrics);
-            if (!valid) {
-                countdownActive = true;
-                syncRecorderState(false);
-                return countdownFor(movement);
-            }
-            await sleep(100);
-        }
+        await sleep(700);
     }
     instruction.textContent = movement.instruction;
 }
 
 async function waitForVerifiedPose(stage) {
     currentMovementStage = stage;
-    const started = performance.now();
-    while (running && !stopWorkflow && performance.now() - started < 30000) {
-        if (!multipleFacesPresent && latestQualityGood && poseMatches(stage, latestPoseMetrics)) return;
+    let matchedFrames = 0;
+    while (running && !stopWorkflow) {
+        if (!multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) matchedFrames++;
+        else matchedFrames = 0;
+        if (matchedFrames >= 3) return;
         await sleep(100);
     }
-    throw new Error("Movement was not verified. Please restart the capture.");
+    throw new Error("Recording cancelled");
 }
 
 async function uploadCompletedVideo(blob, manifest) {
