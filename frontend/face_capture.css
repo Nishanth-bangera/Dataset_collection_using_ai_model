@@ -224,9 +224,57 @@ button:disabled {
 }
 
 .demo-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    flex: 0 0 auto;
+    min-height: 46px;
+    color: #fff;
+    background: linear-gradient(135deg, #3159c9, #6545bd);
+    box-shadow: 0 5px 16px rgba(74, 85, 190, .28);
+    animation: demo-button-glow 2.8s ease-in-out infinite;
+}
+
+.demo-button:hover {
+    background: linear-gradient(135deg, #254bb4, #5637a9);
+    box-shadow: 0 7px 20px rgba(74, 85, 190, .38);
+}
+
+.demo-callout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin: 16px 0 20px;
+    padding: 14px 16px;
+    border: 1px solid #d8e0ff;
+    border-radius: 13px;
+    background: linear-gradient(110deg, #f5f7ff, #fbf8ff);
+    text-align: left;
+}
+
+.demo-callout-copy {
+    display: grid;
+    gap: 4px;
     color: #173b70;
-    background: #eaf0ff;
-    border: 1px solid #c7d2fe;
+}
+
+.demo-callout-copy strong { font-size: .95rem; }
+.demo-callout-copy > span:last-child { color: #667085; font-size: .82rem; }
+
+.demo-callout-badge {
+    color: #5b4bb7;
+    font-size: .65rem;
+    font-weight: 800;
+    letter-spacing: .1em;
+}
+
+.demo-play-icon { font-size: .78rem; }
+
+@keyframes demo-button-glow {
+    0%, 100% { box-shadow: 0 5px 16px rgba(74, 85, 190, .25); }
+    50% { box-shadow: 0 7px 22px rgba(74, 85, 190, .42); }
 }
 
 .demo-overlay {
@@ -474,6 +522,12 @@ button:disabled {
     .demo-instructions { padding: 16px; }
 }
 
+@media (max-width: 520px) {
+    .demo-callout { align-items: flex-start; flex-direction: column; }
+    .demo-button { width: 100%; }
+}
+
 @media (prefers-reduced-motion: reduce) {
     .demo-head, .demo-progress-track > div { transition: none; }
+    .demo-button { animation: none; }
 }
