@@ -510,8 +510,8 @@ def create_video_session(usn: str, request: VideoSessionRequest):
 def complete_video_session(usn: str, request: VideoCompleteRequest):
     usn = _normalized_usn(usn)
     _capture_owner(usn, request.email, request.mobile)
-    if len(request.manifest) != 5 or {item.get("movement") for item in request.manifest} != {"Front", "Left", "Right", "Up", "Down"}:
-        raise HTTPException(status_code=400, detail="A timestamped interval is required for each movement")
+    if [item.get("movement") for item in request.manifest] != ["Front", "Left", "Right", "Down", "Up"]:
+        raise HTTPException(status_code=400, detail="The movement manifest must be Front, Left, Right, Down, Up")
     db = get_supabase()
     rows = db.table("video_sessions").select("raw_video_path,processing_status").eq("session_id", request.session_id).eq("usn", usn).limit(1).execute().data or []
     if not rows:
@@ -528,26 +528,7 @@ def complete_video_session(usn: str, request: VideoCompleteRequest):
         raise
     except Exception as error:
         raise HTTPException(status_code=503, detail="Could not confirm private video upload") from error
-    processing_status = "uploaded"
-    worker_url = os.getenv("VIDEO_PROCESSOR_URL", "").strip().rstrip("/")
-    worker_token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "").strip()
-    if worker_url.startswith("https://") and worker_token:
-        process_payload = json.dumps({
-            "usn": usn, "session_id": request.session_id,
-            "video_path": path, "movement_manifest": request.manifest,
-        }).encode("utf-8")
-        call = urllib.request.Request(worker_url + "/process-video-session", data=process_payload,
-            headers={"Content-Type":"application/json", "Authorization":"Bearer " + worker_token}, method="POST")
-        try:
-            with urllib.request.urlopen(call, timeout=8) as response:
-                json.loads(response.read(64 * 1024))
-            processing_status = "processing"
-        except Exception:
-            get_supabase().table("video_sessions").update({
-                "processing_status":"failed", "error_message":"Processing worker could not be reached",
-            }).eq("session_id", request.session_id).eq("usn", usn).execute()
-            processing_status = "failed"
-    return {"session_id": request.session_id, "processing_status": processing_status}
+    return {"session_id": request.session_id, "processing_status": "uploaded", "video_path": path}
 
 
 @app.post("/face-capture/{usn}/video-session/status")

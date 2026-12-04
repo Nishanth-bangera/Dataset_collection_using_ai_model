@@ -3,6 +3,7 @@
 const video = document.getElementById("video");
 const startButton = document.getElementById("startCamera");
 const stopButton = document.getElementById("stopCamera");
+const submitButton = document.getElementById("submitVideo");
 const instruction = document.getElementById("instruction");
 const faceStatus = document.getElementById("faceStatus");
 const lightStatus = document.getElementById("lightStatus");
@@ -22,11 +23,11 @@ const registeredUSN = (localStorage.getItem("registeredUSN") || "").trim().toUpp
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
 const IMAGE_LIMIT = 45; // legacy registration status display only
 const MOVEMENT_SEQUENCE = [
-    {name:"Front", stage:"FRONT", instruction:"Look directly at the camera."},
-    {name:"Left", stage:"LEFT", instruction:"Slowly move your head left."},
-    {name:"Right", stage:"RIGHT", instruction:"Slowly move your head right."},
-    {name:"Up", stage:"UP", instruction:"Slowly move your head up."},
-    {name:"Down", stage:"DOWN", instruction:"Slowly move your head down."}
+    {name:"Front", stage:"FRONT", instruction:"Please Look Front"},
+    {name:"Left", stage:"LEFT", instruction:"Please Look Left"},
+    {name:"Right", stage:"RIGHT", instruction:"Please Look Right"},
+    {name:"Down", stage:"DOWN", instruction:"Please Look Down"},
+    {name:"Up", stage:"UP", instruction:"Please Look Up"}
 ];
 const fingerprintCanvas = document.createElement("canvas");
 fingerprintCanvas.width = 8;
@@ -69,7 +70,11 @@ let mediaRecorder = null;
 let recordedChunks = [];
 let stopWorkflow = false;
 const completedMovementStages = new Set();
-const IDENTITY_RECHECK_MS = 2500;
+let pendingVideoBlob = null;
+let pendingManifest = null;
+let currentMovementStage = null;
+let multipleFacesPresent = false;
+let countdownActive = false;
 
 let captureOwner = null;
 try {
@@ -421,72 +426,20 @@ async function processFrame() {
         const faces = result.faceLandmarks || [];
         if (faces.length === 0) {
             faceStatus.textContent = "Face Detection: Not detected";
-            identityVerifiedAt = 0;
+            syncRecorderState(false);
             return;
         }
         if (faces.length > 1) {
             faceStatus.textContent = "Multiple faces detected";
-            identityVerifiedAt = 0;
-            cameraMessage.textContent = "Another person detected. Please keep only one person in front of the camera.";
-            speak("Another person detected. Please keep only one person in front of the camera.", true);
+            multipleFacesPresent = true;
+            cameraMessage.textContent = "Multiple persons detected. Please keep only one person in front of the camera.";
+            setInstruction(cameraMessage.textContent);
+            syncRecorderState(false);
             return;
         }
 
+        multipleFacesPresent = false;
         faceStatus.textContent = "Face Detection: Detected";
-        if (identityVerificationRunning || now - identityVerifiedAt > IDENTITY_RECHECK_MS) {
-            if (identityVerificationRunning) return;
-            if (now < identityRetryAfter) return;
-            identityVerificationRunning = true;
-            identityVerifiedAt = 0;
-            cameraMessage.textContent = "Verifying registered participant… capture paused.";
-            setInstruction("Verifying registered participant… capture paused.");
-            try {
-                const canvas = document.createElement("canvas");
-                canvas.width = 320;
-                canvas.height = 240;
-                canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-                const imageBase64 = await new Promise((resolve, reject) => canvas.toBlob(blob => {
-                    if (!blob) return reject(new Error("Could not prepare identity frame"));
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(String(reader.result).split(",")[1]);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                }, "image/jpeg", 0.78));
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 12000);
-                let verification;
-                try {
-                    verification = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/verify-identity", {
-                        method:"POST", headers:{"Content-Type":"application/json"},
-                        body:JSON.stringify({email:captureOwner.email, mobile:captureOwner.mobile, image_base64:imageBase64}),
-                        signal:controller.signal
-                    });
-                } catch (error) {
-                    if (error.name === "AbortError") {
-                        throw new Error("Identity check timed out. The recognition service may be offline or not configured.");
-                    }
-                    throw error;
-                } finally {
-                    clearTimeout(timeout);
-                }
-                if (!verification.verified) throw new Error("Identity could not be confirmed. Please face the camera again.");
-                identityVerifiedAt = performance.now();
-                identityRetryAfter = 0;
-                videoWorkflowStarted = true;
-                cameraMessage.textContent = "Registered participant verified.";
-                setInstruction("Registered participant verified. Starting movement instructions…");
-            } catch (error) {
-                identityVerifiedAt = 0;
-                identityRetryAfter = performance.now() + 5000;
-                cameraMessage.textContent = error.message || "Identity verification unavailable. Capture is paused.";
-                setInstruction(cameraMessage.textContent);
-                speak("Identity verification failed. Please face the camera again.", true);
-                return;
-            } finally {
-                identityVerificationRunning = false;
-            }
-            return;
-        }
         const metrics = getPoseMetrics(faces[0]);
         latestPoseMetrics = metrics;
         observePose(metrics);
@@ -494,7 +447,7 @@ async function processFrame() {
             lastQualityCheckAt = now;
             latestQualityGood = qualityChecks(metrics, video);
         }
-        if (!latestQualityGood) return;
+        syncRecorderState(latestQualityGood && poseMatches(currentMovementStage, metrics));
         if (videoWorkflowStarted && !videoWorkflowRunning) void runVideoWorkflow();
     } finally {
         processingFrame = false;
@@ -502,38 +455,67 @@ async function processFrame() {
 }
 
 function poseMatches(stage, metrics) {
-    if (!metrics) return false;
+    if (!metrics || !stage) return false;
     if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.09 && metrics.pitch >= 0.30 && metrics.pitch <= 0.43;
     if (stage === "LEFT") return metrics.yaw > 0.10;
     if (stage === "RIGHT") return metrics.yaw < -0.10;
-    if (stage === "UP") return metrics.pitch < 0.29;
     if (stage === "DOWN") return metrics.pitch > 0.44;
+    if (stage === "UP") return metrics.pitch < 0.29;
     return false;
+}
+
+function syncRecorderState(validPose) {
+    if (!mediaRecorder || mediaRecorder.state === "inactive" || !videoWorkflowRunning) return;
+    const shouldRecord = validPose && !multipleFacesPresent && !countdownActive;
+    try {
+        if (shouldRecord && mediaRecorder.state === "paused") mediaRecorder.resume();
+        else if (!shouldRecord && mediaRecorder.state === "recording") mediaRecorder.pause();
+    } catch (error) { console.warn("Could not change recorder state", error); }
 }
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 async function countdownFor(movement) {
-    instruction.textContent = movement.name;
+    currentMovementStage = movement.stage;
+    countdownActive = true;
+    instruction.textContent = movement.instruction;
     speak(movement.instruction, true);
-    for (const tick of [3, 2, 1]) {
-        if (stopWorkflow) throw new Error("Recording cancelled");
-        instruction.textContent = movement.name + " — " + tick;
-        await sleep(1000);
+    let validSince = 0;
+    while (running && !stopWorkflow) {
+        const valid = !multipleFacesPresent && latestQualityGood && poseMatches(movement.stage, latestPoseMetrics);
+        if (valid) {
+            if (!validSince) validSince = performance.now();
+            if (performance.now() - validSince >= 500) break;
+        } else validSince = 0;
+        await sleep(100);
     }
+    if (stopWorkflow || !running) throw new Error("Recording cancelled");
+    countdownActive = false;
+    syncRecorderState(true);
+    for (const tick of [3, 2, 1]) {
+        instruction.textContent = movement.instruction + " ? " + tick;
+        const until = performance.now() + 1000;
+        while (performance.now() < until) {
+            const valid = !multipleFacesPresent && latestQualityGood && poseMatches(movement.stage, latestPoseMetrics);
+            if (!valid) {
+                countdownActive = true;
+                syncRecorderState(false);
+                return countdownFor(movement);
+            }
+            await sleep(100);
+        }
+    }
+    instruction.textContent = movement.instruction;
 }
 
-async function waitForVerifiedPose(stage, timeoutMs = 30000) {
+async function waitForVerifiedPose(stage) {
+    currentMovementStage = stage;
     const started = performance.now();
-    let stableFrames = 0;
-    while (running && !stopWorkflow && performance.now() - started < timeoutMs) {
-        if (identityVerifiedAt && performance.now() - identityVerifiedAt < IDENTITY_RECHECK_MS * 2
-            && poseMatches(stage, latestPoseMetrics)) stableFrames++;
-        else stableFrames = 0;
-        if (stableFrames >= 4) return;
-        await sleep(120);
+    while (running && !stopWorkflow && performance.now() - started < 30000) {
+        if (!multipleFacesPresent && latestQualityGood && poseMatches(stage, latestPoseMetrics)) return;
+        await sleep(100);
     }
-    throw new Error("Movement was not verified. Capture stopped safely; please try again.");
+    throw new Error("Movement was not verified. Please restart the capture.");
 }
 
 async function uploadCompletedVideo(blob, manifest) {
@@ -546,30 +528,35 @@ async function uploadCompletedVideo(blob, manifest) {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({...credentials, session_id:sessionId, filename})
     });
+    const supabase = await getBrowserSupabaseClient();
+    const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
+        signed.path, signed.token, new File([blob], filename, {type:blob.type.split(";")[0]}),
+        {contentType:blob.type.split(";")[0], upsert:false}
+    );
+    if (error) throw new Error("Video upload failed: " + error.message);
+    return await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/complete", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({...credentials, session_id:sessionId, manifest})
+    });
+}
+
+async function submitVideo() {
+    if (!pendingVideoBlob || !pendingManifest || submitButton.disabled) return;
+    submitButton.disabled = true;
+    videoStatusText.textContent = "Uploading original recording?";
+    cameraMessage.textContent = "Uploading video to private storage?";
     try {
-        const supabase = await getBrowserSupabaseClient();
-        let lastError;
-        for (let attempt = 0; attempt < 3; attempt++) {
-            const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
-                signed.path, signed.token, new File([blob], filename, {type:blob.type.split(";")[0]}),
-                {contentType:blob.type.split(";")[0], upsert:false}
-            );
-            if (!error) { lastError = null; break; }
-            lastError = error;
-            await sleep(500 * (attempt + 1));
-        }
-        if (lastError) throw new Error("Video upload failed: " + lastError.message);
-        const completed = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/complete", {
-            method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({...credentials, session_id:sessionId, manifest})
-        });
-        return {sessionId, filename, status:completed.processing_status};
+        const result = await uploadCompletedVideo(pendingVideoBlob, pendingManifest);
+        videoStatusText.textContent = "Upload succeeded";
+        cameraMessage.textContent = "Your video has been submitted successfully!";
+        setInstruction("Your video has been submitted successfully!");
+        submitButton.hidden = true;
+        startButton.disabled = true;
+        stopButton.disabled = true;
     } catch (error) {
-        await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/fail", {
-            method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({...credentials, session_id:sessionId, error_message:error.message || "Video upload failed"})
-        }).catch(() => {});
-        throw error;
+        videoStatusText.textContent = "Upload failed: " + (error.message || "Unknown error");
+        cameraMessage.textContent = "Upload failed. Your recording is retained; click Submit Video to retry.";
+        submitButton.disabled = false;
     }
 }
 
@@ -583,60 +570,44 @@ async function runVideoWorkflow() {
     recordedChunks = [];
     const startedAt = performance.now();
     const manifest = [];
-    mediaRecorder = new MediaRecorder(stream, {mimeType});
-    mediaRecorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
-    mediaRecorder.start(1000);
-    videoStatusText.textContent = "Recording: One continuous video";
     try {
-        for (let index = 0; index < MOVEMENT_SEQUENCE.length; index++) {
-            const movement = MOVEMENT_SEQUENCE[index];
-            if (index > 0) manifest[index - 1].end_seconds = (performance.now() - startedAt) / 1000;
-            document.querySelectorAll(".movement-row[data-stage]").forEach(row => {
-                row.classList.toggle("is-active", row.dataset.stage === movement.stage);
-            });
+        mediaRecorder = new MediaRecorder(stream, {mimeType});
+        mediaRecorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
+        mediaRecorder.start(1000);
+        mediaRecorder.pause();
+        videoStatusText.textContent = "Recording: One continuous video";
+        for (const movement of MOVEMENT_SEQUENCE) {
+            if (stopWorkflow) throw new Error("Recording cancelled");
+            document.querySelectorAll(".movement-row[data-stage]").forEach(row => row.classList.toggle("is-active", row.dataset.stage === movement.stage));
             await countdownFor(movement);
             const startSeconds = (performance.now() - startedAt) / 1000;
-            videoStatusText.textContent = "Recording — verifying " + movement.name;
             await waitForVerifiedPose(movement.stage);
             completedMovementStages.add(movement.stage);
-            videoStatusText.textContent = movement.name + " movement verified";
             setProgress();
-            manifest.push({movement:movement.name, start_seconds:startSeconds, end_seconds:null,
-                command_at_seconds:(performance.now() - startedAt) / 1000});
+            manifest.push({movement:movement.name, start_seconds:startSeconds,
+                end_seconds:(performance.now() - startedAt) / 1000});
         }
-        manifest[manifest.length - 1].end_seconds = (performance.now() - startedAt) / 1000;
-        const recorderStopped = new Promise(resolve => mediaRecorder.addEventListener("stop", resolve, {once:true}));
+        currentMovementStage = null;
+        const stopped = new Promise(resolve => mediaRecorder.addEventListener("stop", resolve, {once:true}));
         if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
-        await recorderStopped;
-        const blob = new Blob(recordedChunks, {type:mimeType.split(";")[0]});
+        await stopped;
+        pendingVideoBlob = new Blob(recordedChunks, {type:mimeType.split(";")[0]});
+        pendingManifest = manifest;
         running = false;
         stopCameraTracks();
-        videoStatusText.textContent = "Uploading original recording…";
-        cameraMessage.textContent = "Video recorded. Uploading to private storage.";
-        const uploadResult = await uploadCompletedVideo(blob, manifest);
-        videoStatusText.textContent = uploadResult.status === "processing" ? "Processing" : "Uploaded — processing pending";
-        for (let attempt = 0; uploadResult.status === "processing" && attempt < 200; attempt++) {
-            await sleep(3000);
-            const status = await apiJson("/face-capture/" + encodeURIComponent(registeredUSN) + "/video-session/status", {
-                method:"POST", headers:{"Content-Type":"application/json"},
-                body:JSON.stringify({...captureOwner, session_id:uploadResult.sessionId, filename:uploadResult.filename})
-            });
-            videoStatusText.textContent = status.processing_status;
-            if (["completed", "failed"].includes(status.processing_status)) {
-                uploadResult.status = status.processing_status;
-                if (status.error_message) cameraMessage.textContent = status.error_message;
-                break;
-            }
-        }
-        setInstruction(uploadResult.status === "completed"
-            ? "Movement video processing completed."
-            : "Original video is stored. Processing status: " + uploadResult.status + ".");
+        videoWorkflowRunning = false;
+        videoStatusText.textContent = "Recording complete. Ready to submit.";
+        cameraMessage.textContent = "All five movements are complete. Submit your original video.";
+        setInstruction("Recording complete. Click Submit Video.");
+        submitButton.hidden = false;
+        submitButton.disabled = false;
+        startButton.disabled = true;
+        stopButton.disabled = true;
     } catch (error) {
         if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
         videoStatusText.textContent = "Failed: " + (error.message || "recording error");
         cameraMessage.textContent = error.message || "Recording could not be completed.";
-        setInstruction("Recording paused. Please restart when ready.");
-    } finally {
+        setInstruction("Recording stopped. Please start again when ready.");
         videoWorkflowRunning = false;
         running = false;
         stopCameraTracks();
@@ -677,20 +648,17 @@ async function startCamera() {
     }
     try {
         startButton.disabled = true;
-        cameraMessage.textContent = "Starting camera and checking saved images...";
-        const statusPromise = refreshCaptureStatus();
+        cameraMessage.textContent = "Starting camera...";
         const cameraPromise = navigator.mediaDevices.getUserMedia({
             video:{facingMode:{ideal:cameraFacing.value || "user"}, width:{ideal:640}, height:{ideal:480}},
             audio:false
         });
-        const [statusResult, cameraResult] = await Promise.allSettled([statusPromise, cameraPromise.then(async value => {
+        const cameraResult = await cameraPromise.then(async value => {
             stream = value;
             video.srcObject = value;
             await video.play();
-        })]);
+        }).then(() => ({status:"fulfilled"}), reason => ({status:"rejected", reason}));
         if (cameraResult.status === "rejected") throw cameraResult.reason;
-        if (statusResult.status === "rejected") throw statusResult.reason;
-        const status = statusResult.value;
         for (const track of stream.getVideoTracks()) {
             track.addEventListener("ended", () => {
                 if (running) {
@@ -702,6 +670,7 @@ async function startCamera() {
         }
         await ensureFaceModel();
         running = true;
+        videoWorkflowStarted = true;
         processingFrame = false;
         capturePreparing = false;
         lastAcceptedMetrics = null;
@@ -712,9 +681,10 @@ async function startCamera() {
         stopButton.disabled = false;
         cameraFacing.disabled = true;
         cameraMessage.textContent = "Camera active. Keep one face in view and move naturally.";
-        setInstruction("Verifying registered participant…", true);
+        setInstruction("Camera ready. Follow the movement instructions.", true);
         setProgress();
         detectLoop();
+        void runVideoWorkflow();
     } catch (error) {
         running = false;
         stopCameraTracks();
@@ -739,24 +709,9 @@ function initialize() {
     }
     studentSession.textContent = "Student: " + (captureOwner.name || "Registered student") + " — USN: " + registeredUSN;
     void ensureFaceModel().catch(error => console.warn("Face model preload failed; it will retry when the camera starts.", error));
-    count = 0;
-    savedNames = new Set();
     setProgress();
-    refreshCaptureStatus().then(status => {
-        if (status.complete) {
-            setInstruction("Your face registration is complete. Start a guided movement video when ready.");
-            cameraMessage.textContent = "Ready to record a separate movement video.";
-            startButton.disabled = false;
-        } else {
-            cameraMessage.textContent = status.image_count
-                ? "Resuming from " + status.image_count + " images saved in private storage."
-                : "Ready to capture face images.";
-            startButton.disabled = false;
-        }
-    }).catch(error => {
-        showError(error);
-        startButton.disabled = true;
-    });
+    cameraMessage.textContent = "Ready to record the guided movement video.";
+    startButton.disabled = false;
 }
 
 voiceGuidance.addEventListener("change", () => {
@@ -764,6 +719,7 @@ voiceGuidance.addEventListener("change", () => {
     else if (running) speak("Follow the movement shown on screen.");
 });
 startButton.addEventListener("click", startCamera);
+submitButton.addEventListener("click", submitVideo);
 stopButton.addEventListener("click", () => {
     stopWorkflow = true;
     running = false;
