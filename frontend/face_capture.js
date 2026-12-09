@@ -55,6 +55,7 @@ let count = 0;
 let savedNames = new Set();
 let browserSupabasePromise = null;
 let browserSupabaseConfigPromise = null;
+let tusClientPromise = null;
 let lastSpokenText = "";
 let lastSpokenAt = 0;
 let voiceQueue = [];
@@ -526,10 +527,10 @@ async function uploadLargeVideoWithTus(signed, filename, blob, onProgress) {
     const storageHost = supabaseUrl.hostname.endsWith(".supabase.co")
         ? `https://${supabaseUrl.hostname.split(".")[0]}.storage.supabase.co`
         : supabaseUrl.origin;
-    const {Upload} = await import("https://esm.sh/tus-js-client@4");
+    const tus = await loadTusClient();
     const file = new File([blob], filename, {type:blob.type.split(";")[0]});
     await new Promise((resolve, reject) => {
-        const upload = new Upload(file, {
+        const upload = new tus.Upload(file, {
             endpoint:storageHost + "/storage/v1/upload/resumable",
             retryDelays:[0, 1000, 3000, 5000, 10000],
             headers:{"x-signature":signed.token, "apikey":config.supabase_publishable_key},
@@ -551,6 +552,27 @@ async function uploadLargeVideoWithTus(signed, filename, blob, onProgress) {
             upload.start();
         }).catch(reject);
     });
+}
+
+function loadTusClient() {
+    if (window.tus && typeof window.tus.Upload === "function") return Promise.resolve(window.tus);
+    if (!tusClientPromise) {
+        tusClientPromise = new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = "https://cdn.jsdelivr.net/npm/tus-js-client@4/dist/tus.min.js";
+            script.async = true;
+            script.onload = () => {
+                if (window.tus && typeof window.tus.Upload === "function") resolve(window.tus);
+                else reject(new Error("The browser upload library did not initialize."));
+            };
+            script.onerror = () => reject(new Error("Could not load the large-video upload library."));
+            document.head.appendChild(script);
+        }).catch(error => {
+            tusClientPromise = null;
+            throw error;
+        });
+    }
+    return tusClientPromise;
 }
 
 async function uploadSmallVideoWithProgress(signed, filename, blob, onProgress) {
