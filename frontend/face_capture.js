@@ -780,7 +780,9 @@ async function runVideoWorkflow() {
     const manifest = [];
     try {
         try {
-            mediaRecorder = new MediaRecorder(stream, {mimeType, videoBitsPerSecond:1200000});
+            // Lower recording bitrate reduces upload time while keeping capture
+            // resolution and movement timing unchanged.
+            mediaRecorder = new MediaRecorder(stream, {mimeType, videoBitsPerSecond:800000});
         } catch {
             mediaRecorder = new MediaRecorder(stream, {mimeType});
         }
