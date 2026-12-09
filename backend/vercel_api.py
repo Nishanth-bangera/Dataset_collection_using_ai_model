@@ -9,6 +9,7 @@ import io
 import base64
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -95,6 +96,19 @@ def _normalized_usn(raw_usn: str) -> str:
             detail="USN is required and cannot contain path separators",
         )
     return usn
+
+
+def _normalized_name(value: str | None) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "")
+    return " ".join(normalized.split()).casefold()
+
+
+def _same_student(existing: dict, name: str, email: str, mobile: str) -> bool:
+    return (
+        _normalized_name(existing.get("name")) == _normalized_name(name)
+        and str(existing.get("email") or "").strip().casefold() == email.casefold()
+        and str(existing.get("mobile") or "").strip() == mobile.strip()
+    )
 
 
 def _storage_folder(usn: str) -> str:
@@ -330,7 +344,7 @@ def public_config():
 
 @app.post("/register")
 def register_student(student: Student):
-    name = student.name.strip()
+    name = " ".join(unicodedata.normalize("NFKC", student.name).split())
     usn = _normalized_usn(student.usn)
     email = str(student.email).strip().lower()
     mobile = student.mobile.strip()
@@ -341,13 +355,14 @@ def register_student(student: Student):
     db = get_supabase()
     existing = _get_student(usn)
     if existing:
-        same_person = (
-            existing["name"].strip().casefold() == name.casefold()
-            and existing["email"].strip().casefold() == email.casefold()
-            and existing["mobile"].strip() == mobile
-        )
-        if not same_person:
-            raise HTTPException(status_code=409, detail="These details do not match the existing USN")
+        if not _same_student(existing, name, email, mobile):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This USN already has a student record with different details. "
+                    "Check the USN; if this student is new, ask an administrator to correct the existing record."
+                ),
+            )
         return _student_result(existing, existing=True)
 
     try:
@@ -358,9 +373,7 @@ def register_student(student: Student):
         if _is_duplicate_error(error):
             # A simultaneous registration may have won the unique constraint.
             existing = _get_student(usn)
-            if existing and existing["name"].strip().casefold() == name.casefold() \
-                    and existing["email"].strip().casefold() == email.casefold() \
-                    and existing["mobile"].strip() == mobile:
+            if existing and _same_student(existing, name, email, mobile):
                 return _student_result(existing, existing=True)
             raise HTTPException(status_code=409, detail="USN, email or mobile number is already registered") from error
         raise HTTPException(status_code=500, detail="Student registration could not be completed") from error
