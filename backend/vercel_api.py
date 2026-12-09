@@ -557,7 +557,46 @@ def complete_video_session(usn: str, request: VideoCompleteRequest):
         raise
     except Exception as error:
         raise HTTPException(status_code=503, detail="Could not confirm private video upload") from error
-    return {"session_id": request.session_id, "processing_status": "uploaded", "video_path": path}
+    service_url = os.getenv("VIDEO_PROCESSOR_URL", "").strip().rstrip("/")
+    service_token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "").strip()
+    if not service_url.startswith("https://") or not service_token:
+        detail = "Video processing service is not configured"
+        db.table("video_sessions").update({
+            "processing_status": "failed", "error_message": detail,
+        }).eq("session_id", request.session_id).eq("usn", usn).execute()
+        raise HTTPException(status_code=503, detail=detail)
+
+    payload = json.dumps({
+        "usn": usn,
+        "session_id": request.session_id,
+        "video_path": path,
+        "movement_manifest": request.manifest,
+    }).encode("utf-8")
+    processing_request = urllib.request.Request(
+        service_url + "/process-video-session",
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + service_token},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(processing_request, timeout=10) as response:
+            result = json.loads(response.read(64 * 1024))
+        if (not isinstance(result, dict) or result.get("session_id") != request.session_id
+                or result.get("processing_status") != "processing"):
+            raise ValueError("Processing service returned an invalid response")
+    except urllib.error.HTTPError as error:
+        detail = f"Video processing service rejected the recording ({error.code})"
+        db.table("video_sessions").update({
+            "processing_status": "failed", "error_message": detail,
+        }).eq("session_id", request.session_id).eq("usn", usn).execute()
+        raise HTTPException(status_code=503, detail=detail) from error
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as error:
+        detail = "Video processing service could not start the recording"
+        db.table("video_sessions").update({
+            "processing_status": "failed", "error_message": detail,
+        }).eq("session_id", request.session_id).eq("usn", usn).execute()
+        raise HTTPException(status_code=503, detail=detail) from error
+    return {"session_id": request.session_id, "processing_status": "processing", "video_path": path}
 
 
 @app.post("/face-capture/{usn}/video-session/status")

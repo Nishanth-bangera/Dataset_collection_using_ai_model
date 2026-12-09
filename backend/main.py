@@ -500,8 +500,12 @@ def _process_video_job(request: VideoProcessingRequest):
             table.update({"processing_status": "classifying"}).eq("session_id", request.session_id).execute()
             for result in results:
                 predicted = result["predicted_movement"]
+                expected = result["expected_movement"]
                 dataset_root = Path(os.getenv("MOVEMENT_DATASET_DIR", "dataset")).resolve()
-                category_dir = dataset_root / predicted
+                # The browser's verified pose stage defines the capture label. Keep the
+                # classifier prediction as metadata instead of routing a valid Down clip
+                # into another student's movement folder on a weak motion score.
+                category_dir = dataset_root / expected
                 category_dir.mkdir(parents=True, exist_ok=True)
                 local_clip = category_dir / result["filename"]
                 if not local_clip.exists():
@@ -511,7 +515,7 @@ def _process_video_job(request: VideoProcessingRequest):
                     metadata_path.write_text(json.dumps({
                         key: value for key, value in result.items() if key != "clip_path"
                     }, indent=2), encoding="utf-8")
-                destination = f"processed_clips/{request.usn}/{request.session_id}/{predicted}/{result['filename']}"
+                destination = f"processed_clips/{request.usn}/{request.session_id}/{expected}/{result['filename']}"
                 clip_id = f"{request.session_id}-{result['filename'].rsplit('_', 1)[-1].split('.')[0]}"
                 existing = db.table("video_clips").select("clip_id").eq("clip_id", clip_id).limit(1).execute().data or []
                 if existing:

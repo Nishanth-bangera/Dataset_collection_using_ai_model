@@ -44,9 +44,9 @@ identity verification. It timestamps the five instructed pose windows, uploads
 the original to `face-datasets/raw_videos/original_recordings/<USN>/` using a
 short-lived signed URL, then calls the configured Python processing service.
 That service splits the original by manifest timestamps and stores clips under
-`processed_clips/<USN>/<session>/<predicted movement>/`, retaining the original.
+`processed_clips/<USN>/<session>/<guided movement>/`, retaining the original.
 It also copies categorized clips and prediction JSON into
-`MOVEMENT_DATASET_DIR/<predicted movement>/` on the processing host (defaults to
+`MOVEMENT_DATASET_DIR/<guided movement>/` on the processing host (defaults to
 `dataset/`). Set this to persistent storage when deploying the worker.
 Additive `video_sessions` and `video_clips` table definitions and allowed video
 MIME types are in `backend/schema.sql`; apply the SQL manually before enabling

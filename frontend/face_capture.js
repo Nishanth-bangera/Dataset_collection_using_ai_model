@@ -34,7 +34,7 @@ const MOVEMENT_SEQUENCE = [
     {name:"Front", stage:"FRONT", instruction:"Please Look Front"},
     {name:"Right", stage:"RIGHT", instruction:"Please Look Right"},
     {name:"Up", stage:"UP", instruction:"Please Look Up"},
-    {name:"Down", stage:"DOWN", instruction:"Please Look Down"}
+    {name:"Down", stage:"DOWN", instruction:"Lower your chin and look down"}
 ];
 const fingerprintCanvas = document.createElement("canvas");
 fingerprintCanvas.width = 8;
@@ -81,7 +81,7 @@ const completedMovementStages = new Set();
 let pendingVideoBlob = null;
 let pendingManifest = null;
 let pendingVideoUpload = null;
-let currentMovementStage = null;
+let frontPitchBaseline = null;
 let multipleFacesPresent = false;
 let countdownActive = false;
 let demoRunToken = 0;
@@ -441,7 +441,8 @@ async function processFrame() {
         const faces = result.faceLandmarks || [];
         if (faces.length === 0) {
             faceStatus.textContent = "Face Detection: Not detected";
-            syncRecorderState(false);
+            latestPoseMetrics = null;
+            multipleFacesPresent = false;
             return;
         }
         if (faces.length > 1) {
@@ -449,7 +450,6 @@ async function processFrame() {
             multipleFacesPresent = true;
             cameraMessage.textContent = "Multiple persons detected. Please keep only one person in front of the camera.";
             setInstruction(cameraMessage.textContent);
-            syncRecorderState(false);
             return;
         }
 
@@ -461,8 +461,7 @@ async function processFrame() {
             lastQualityCheckAt = now;
             latestQualityGood = qualityChecks(metrics, video);
         }
-        // Lighting and blur remain informational; pose and one face control recording.
-        syncRecorderState(poseMatches(currentMovementStage, metrics));
+        // The video is recorded continuously so its timestamps match the movement manifest.
         if (videoWorkflowStarted && !videoWorkflowRunning) void runVideoWorkflow();
     } finally {
         processingFrame = false;
@@ -474,24 +473,15 @@ function poseMatches(stage, metrics) {
     if (stage === "FRONT") return Math.abs(metrics.yaw) < 0.18 && metrics.pitch >= 0.20 && metrics.pitch <= 0.55;
     if (stage === "LEFT") return metrics.yaw > 0.08;
     if (stage === "RIGHT") return metrics.yaw < -0.08;
-    if (stage === "DOWN") return metrics.pitch > 0.42;
-    if (stage === "UP") return metrics.pitch < 0.31;
+    const neutralPitch = frontPitchBaseline ?? 0.34;
+    if (stage === "DOWN") return Math.abs(metrics.yaw) < 0.28 && metrics.pitch > neutralPitch + 0.025;
+    if (stage === "UP") return Math.abs(metrics.yaw) < 0.28 && metrics.pitch < neutralPitch - 0.025;
     return false;
-}
-
-function syncRecorderState(validPose) {
-    if (!mediaRecorder || mediaRecorder.state === "inactive" || !videoWorkflowRunning) return;
-    const shouldRecord = validPose && !multipleFacesPresent;
-    try {
-        if (shouldRecord && mediaRecorder.state === "paused") mediaRecorder.resume();
-        else if (!shouldRecord && mediaRecorder.state === "recording") mediaRecorder.pause();
-    } catch (error) { console.warn("Could not change recorder state", error); }
 }
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 async function countdownFor(movement) {
-    currentMovementStage = movement.stage;
     countdownActive = false;
     instruction.textContent = movement.instruction;
     speak(movement.instruction, true);
@@ -504,9 +494,27 @@ async function countdownFor(movement) {
 }
 
 async function waitForVerifiedPose(stage) {
-    currentMovementStage = stage;
+    let stableSince = 0;
+    const frontPitchSamples = [];
     while (running && !stopWorkflow) {
-        if (!multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) return;
+        if (!multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) {
+            const now = performance.now();
+            if (!stableSince) stableSince = now;
+            if (stage === "FRONT") frontPitchSamples.push(latestPoseMetrics.pitch);
+            if (now - stableSince >= 450) {
+                if (stage === "FRONT" && frontPitchSamples.length) {
+                    frontPitchSamples.sort((a, b) => a - b);
+                    frontPitchBaseline = frontPitchSamples[Math.floor(frontPitchSamples.length / 2)];
+                }
+                await sleep(700);
+                if (running && !stopWorkflow && !multipleFacesPresent && poseMatches(stage, latestPoseMetrics)) return;
+                stableSince = 0;
+                frontPitchSamples.length = 0;
+            }
+        } else {
+            stableSince = 0;
+            frontPitchSamples.length = 0;
+        }
         await sleep(100);
     }
     throw new Error("Recording cancelled");
@@ -620,20 +628,22 @@ async function submitVideo() {
     videoStatusText.textContent = `Preparing ${megabytes(pendingVideoBlob.size)} MB video upload...`;
     cameraMessage.textContent = "Preparing secure video upload...";
     try {
-        await uploadCompletedVideo(pendingVideoBlob, pendingManifest, onProgress, () => {
+        const result = await uploadCompletedVideo(pendingVideoBlob, pendingManifest, onProgress, () => {
             videoStatusText.textContent = "Upload complete. Confirming private storage...";
             cameraMessage.textContent = "Confirming the original video in private storage...";
         });
-        videoStatusText.textContent = "Upload succeeded";
-        cameraMessage.textContent = "Your video has been submitted successfully!";
-        setInstruction("Your video has been submitted successfully!");
+        videoStatusText.textContent = result.processing_status === "processing"
+            ? "Upload succeeded. Movement clips are processing."
+            : "Upload succeeded";
+        cameraMessage.textContent = "Your video is submitted. The Down pose and other movement clips are being processed.";
+        setInstruction("Video submitted. Movement clips are processing.");
         submitButton.hidden = true;
         startButton.disabled = true;
         stopButton.disabled = true;
         setProgress();
     } catch (error) {
-        videoStatusText.textContent = "Upload failed: " + (error.message || "Unknown error");
-        cameraMessage.textContent = "Upload failed. Your recording is retained; click Submit Video to retry.";
+        videoStatusText.textContent = "Submission failed: " + (error.message || "Unknown error");
+        cameraMessage.textContent = "Your original recording is retained. Click Submit Video to retry submission and processing.";
         submitButton.disabled = false;
         setProgress();
     }
@@ -742,8 +752,8 @@ async function runVideoWorkflow() {
         }
         mediaRecorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
         mediaRecorder.start(1000);
-        mediaRecorder.pause();
         videoStatusText.textContent = "Recording: One continuous video";
+        frontPitchBaseline = null;
         for (const movement of MOVEMENT_SEQUENCE) {
             if (stopWorkflow) throw new Error("Recording cancelled");
             document.querySelectorAll(".movement-row[data-stage]").forEach(row => row.classList.toggle("is-active", row.dataset.stage === movement.stage));
@@ -755,7 +765,6 @@ async function runVideoWorkflow() {
             manifest.push({movement:movement.name, start_seconds:startSeconds,
                 end_seconds:(performance.now() - startedAt) / 1000});
         }
-        currentMovementStage = null;
         const stopped = new Promise(resolve => mediaRecorder.addEventListener("stop", resolve, {once:true}));
         if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
         await stopped;
@@ -765,7 +774,7 @@ async function runVideoWorkflow() {
         stopCameraTracks();
         videoWorkflowRunning = false;
         videoStatusText.textContent = "Recording complete. Ready to submit.";
-        cameraMessage.textContent = "All five movements are complete. Submit your original video.";
+        cameraMessage.textContent = "All five movements, including looking down, are complete. Submit your original video.";
         setInstruction("Recording complete. Click Submit Video.");
         submitButton.hidden = false;
         submitButton.disabled = false;
