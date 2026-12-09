@@ -36,6 +36,7 @@ const MOVEMENT_SEQUENCE = [
     {name:"Up", stage:"UP", instruction:"Please Look Up"},
     {name:"Down", stage:"DOWN", instruction:"Lower your chin and look down"}
 ];
+const MULTIPLE_PERSON_WARNING = "Multiple persons detected. Please keep only one person in front of the camera.";
 const fingerprintCanvas = document.createElement("canvas");
 fingerprintCanvas.width = 8;
 fingerprintCanvas.height = 8;
@@ -83,6 +84,7 @@ let pendingVideoBlob = null;
 let pendingManifest = null;
 let pendingVideoUpload = null;
 let frontPitchBaseline = null;
+let activeMovementInstruction = null;
 let multipleFacesPresent = false;
 let countdownActive = false;
 let demoRunToken = 0;
@@ -444,17 +446,19 @@ async function processFrame() {
             faceStatus.textContent = "Face Detection: Not detected";
             latestPoseMetrics = null;
             multipleFacesPresent = false;
+            clearMultiplePersonWarning("No face detected. Keep one face in view.");
             return;
         }
         if (faces.length > 1) {
             faceStatus.textContent = "Multiple faces detected";
             multipleFacesPresent = true;
-            cameraMessage.textContent = "Multiple persons detected. Please keep only one person in front of the camera.";
-            setInstruction(cameraMessage.textContent);
+            cameraMessage.textContent = MULTIPLE_PERSON_WARNING;
+            setInstruction(MULTIPLE_PERSON_WARNING);
             return;
         }
 
         multipleFacesPresent = false;
+        clearMultiplePersonWarning("Camera active. Keep one face in view and move naturally.");
         faceStatus.textContent = "Face Detection: Detected";
         const metrics = getPoseMetrics(faces[0]);
         latestPoseMetrics = metrics;
@@ -466,6 +470,13 @@ async function processFrame() {
         if (videoWorkflowStarted && !videoWorkflowRunning) void runVideoWorkflow();
     } finally {
         processingFrame = false;
+    }
+}
+
+function clearMultiplePersonWarning(message) {
+    if (cameraMessage.textContent === MULTIPLE_PERSON_WARNING) cameraMessage.textContent = message;
+    if (instruction.textContent === MULTIPLE_PERSON_WARNING) {
+        setInstruction(activeMovementInstruction || "Keep one face in view and move naturally.");
     }
 }
 
@@ -484,6 +495,7 @@ function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 async function countdownFor(movement) {
     countdownActive = false;
+    activeMovementInstruction = movement.instruction;
     instruction.textContent = movement.instruction;
     speak(movement.instruction, true);
     for (const tick of [3, 2, 1]) {
