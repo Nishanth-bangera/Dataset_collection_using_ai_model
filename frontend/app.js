@@ -22,7 +22,6 @@ function renderRegistration() {
   document.getElementById("root").innerHTML = `
     <main class="shell">
       <section class="card" aria-labelledby="page-title">
-        <div class="brand-mark" aria-hidden="true">40</div>
         <h1 id="page-title">Register student</h1>
         <p class="subtitle">Enter your details to begin face capture.</p>
         <form id="registrationForm">
@@ -46,6 +45,7 @@ function renderRegistration() {
 
   const form = document.getElementById("registrationForm");
   form.addEventListener("submit", async event => {
+    event.preventEvent?.();
     event.preventDefault();
     const message = document.getElementById("registrationMessage");
     const submit = document.getElementById("submitRegistration");
