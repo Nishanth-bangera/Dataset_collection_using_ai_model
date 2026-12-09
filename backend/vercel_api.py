@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from PIL import Image, UnidentifiedImageError
@@ -537,7 +537,7 @@ def create_video_session(usn: str, request: VideoSessionRequest):
 
 
 @app.post("/face-capture/{usn}/video-session/complete")
-def complete_video_session(usn: str, request: VideoCompleteRequest):
+def complete_video_session(usn: str, request: VideoCompleteRequest, background_tasks: BackgroundTasks):
     usn = _normalized_usn(usn)
     _capture_owner(usn, request.email, request.mobile)
     if [item.get("movement") for item in request.manifest] != ["Left", "Front", "Right", "Up", "Down"]:
@@ -547,6 +547,9 @@ def complete_video_session(usn: str, request: VideoCompleteRequest):
     if not rows:
         raise HTTPException(status_code=404, detail="Recording session not found")
     path = rows[0]["raw_video_path"]
+    current_status = rows[0]["processing_status"]
+    if current_status in {"processing", "splitting", "classifying", "completed"}:
+        return {"session_id": request.session_id, "processing_status": current_status, "video_path": path}
     try:
         folder = "/".join(path.split("/")[:-1])
         files = db.storage.from_(STORAGE_BUCKET).list(folder) or []
@@ -564,52 +567,52 @@ def complete_video_session(usn: str, request: VideoCompleteRequest):
             }).eq("session_id", request.session_id).eq("usn", usn).execute()
             raise HTTPException(status_code=409, detail="This student has already submitted a video")
         db.table("video_sessions").update({
-            "processing_status": "uploaded", "movement_manifest": request.manifest,
+            "processing_status": "processing", "movement_manifest": request.manifest,
         }).eq("session_id", request.session_id).eq("usn", usn).execute()
     except HTTPException:
         raise
     except Exception as error:
         raise HTTPException(status_code=503, detail="Could not confirm private video upload") from error
+    background_tasks.add_task(
+        _start_video_processing, usn, request.session_id, path, request.manifest
+    )
+    return {"session_id": request.session_id, "processing_status": "processing", "video_path": path}
+
+
+def _start_video_processing(usn: str, session_id: str, path: str, manifest: list[dict]):
+    """Start clip processing after the upload confirmation response has returned."""
+    db = get_supabase()
     service_url = os.getenv("VIDEO_PROCESSOR_URL", "").strip().rstrip("/")
     service_token = os.getenv("VIDEO_PROCESSOR_SERVICE_TOKEN", "").strip()
     if not service_url.startswith("https://") or not service_token:
         detail = "Video processing service is not configured"
-        db.table("video_sessions").update({
-            "processing_status": "failed", "error_message": detail,
-        }).eq("session_id", request.session_id).eq("usn", usn).execute()
-        raise HTTPException(status_code=503, detail=detail)
-
-    payload = json.dumps({
-        "usn": usn,
-        "session_id": request.session_id,
-        "video_path": path,
-        "movement_manifest": request.manifest,
-    }).encode("utf-8")
-    processing_request = urllib.request.Request(
-        service_url + "/process-video-session",
-        data=payload,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + service_token},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(processing_request, timeout=10) as response:
-            result = json.loads(response.read(64 * 1024))
-        if (not isinstance(result, dict) or result.get("session_id") != request.session_id
-                or result.get("processing_status") != "processing"):
-            raise ValueError("Processing service returned an invalid response")
-    except urllib.error.HTTPError as error:
-        detail = f"Video processing service rejected the recording ({error.code})"
-        db.table("video_sessions").update({
-            "processing_status": "failed", "error_message": detail,
-        }).eq("session_id", request.session_id).eq("usn", usn).execute()
-        raise HTTPException(status_code=503, detail=detail) from error
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as error:
-        detail = "Video processing service could not start the recording"
-        db.table("video_sessions").update({
-            "processing_status": "failed", "error_message": detail,
-        }).eq("session_id", request.session_id).eq("usn", usn).execute()
-        raise HTTPException(status_code=503, detail=detail) from error
-    return {"session_id": request.session_id, "processing_status": "processing", "video_path": path}
+    else:
+        payload = json.dumps({
+            "usn": usn,
+            "session_id": session_id,
+            "video_path": path,
+            "movement_manifest": manifest,
+        }).encode("utf-8")
+        processing_request = urllib.request.Request(
+            service_url + "/process-video-session",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + service_token},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(processing_request, timeout=10) as response:
+                result = json.loads(response.read(64 * 1024))
+            if (isinstance(result, dict) and result.get("session_id") == session_id
+                    and result.get("processing_status") == "processing"):
+                return
+            detail = "Processing service returned an invalid response"
+        except urllib.error.HTTPError as error:
+            detail = f"Video processing service rejected the recording ({error.code})"
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
+            detail = "Video processing service could not start the recording"
+    db.table("video_sessions").update({
+        "processing_status": "failed", "error_message": detail,
+    }).eq("session_id", session_id).eq("usn", usn).execute()
 
 
 @app.post("/face-capture/{usn}/video-session/status")
