@@ -1,7 +1,3 @@
-import React, {useEffect, useRef, useState} from "https://esm.sh/react@18.3.1";
-import {createRoot} from "https://esm.sh/react-dom@18.3.1/client?external=react";
-
-const h = React.createElement;
 const IMAGE_COUNT = 40;
 const CAPTURE_INTERVAL_MS = 360;
 const API_BASE_URL = window.location.port === "5500" ? "http://127.0.0.1:8000" : "";
@@ -13,36 +9,76 @@ async function apiJson(path, options = {}) {
   return body;
 }
 
-function Field({id, label, type = "text", ...props}) {
-  return h(React.Fragment, null,
-    h("label", {htmlFor: id}, label),
-    h("input", {id, name: id, type, required: true, ...props})
-  );
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
 }
 
-function Registration() {
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+function renderRegistration() {
+  document.getElementById("root").innerHTML = `
+    <main class="shell">
+      <section class="card" aria-labelledby="page-title">
+        <div class="brand-mark" aria-hidden="true">40</div>
+        <h1 id="page-title">Register student</h1>
+        <p class="subtitle">Enter your details to begin face capture.</p>
+        <form id="registrationForm">
+          <label for="name">Full name</label>
+          <input id="name" name="name" type="text" autocomplete="name" required maxlength="100">
 
-  async function submit(event) {
+          <label for="usn">USN</label>
+          <input id="usn" name="usn" type="text" autocomplete="off" required maxlength="64" placeholder="Example: 4SN23CS001">
+
+          <label for="email">Email address</label>
+          <input id="email" name="email" type="email" autocomplete="email" required maxlength="254">
+
+          <label for="contact_number">Contact number</label>
+          <input id="contact_number" name="contact_number" type="tel" inputmode="numeric" autocomplete="tel" pattern="[0-9]{10}" maxlength="10" required>
+
+          <p id="registrationMessage" class="message" role="alert" aria-live="polite"></p>
+          <button id="submitRegistration" type="submit">Continue to camera</button>
+        </form>
+      </section>
+    </main>`;
+
+  const form = document.getElementById("registrationForm");
+  form.addEventListener("submit", async event => {
     event.preventDefault();
-    setError("");
-    const data = new FormData(event.currentTarget);
-    const name = String(data.get("name") || "").trim();
-    const usn = String(data.get("usn") || "").trim().toUpperCase();
-    const email = String(data.get("email") || "").trim().toLowerCase();
-    const contactNumber = String(data.get("contact_number") || "").trim();
-    if (!name || !usn || !email || !contactNumber) return setError("Complete all fields to continue.");
-    if (!/^[A-Z0-9_.-]{1,64}$/.test(usn)) return setError("USN may contain letters, numbers, dots, hyphens, and underscores.");
-    if (!/^\S+@\S+\.\S+$/.test(email)) return setError("Enter a valid email address.");
-    if (!/^\d{10}$/.test(contactNumber)) return setError("Contact number must contain exactly 10 digits.");
+    const message = document.getElementById("registrationMessage");
+    const submit = document.getElementById("submitRegistration");
+    const name = document.getElementById("name").value.trim();
+    const usn = document.getElementById("usn").value.trim().toUpperCase();
+    const email = document.getElementById("email").value.trim().toLowerCase();
+    const contactNumber = document.getElementById("contact_number").value.trim();
 
-    setBusy(true);
+    message.textContent = "";
+    if (!name || !usn || !email || !contactNumber) {
+      message.textContent = "Complete all fields to continue.";
+      return;
+    }
+    if (!/^[A-Z0-9_.-]{1,64}$/.test(usn)) {
+      message.textContent = "USN may contain letters, numbers, dots, hyphens, and underscores.";
+      return;
+    }
+    if (!/^\S+@\S+\.\S+$/.test(email)) {
+      message.textContent = "Enter a valid email address.";
+      return;
+    }
+    if (!/^\d{10}$/.test(contactNumber)) {
+      message.textContent = "Contact number must contain exactly 10 digits.";
+      return;
+    }
+
+    submit.disabled = true;
+    submit.textContent = "Registering…";
     try {
       const student = await apiJson("/register", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({name, usn, email, contact_number: contactNumber, mobile: contactNumber})
+        body: JSON.stringify({name, usn, email, mobile: contactNumber})
       });
       localStorage.setItem("registeredUSN", student.student || usn);
       sessionStorage.setItem("faceCaptureOwner", JSON.stringify({
@@ -52,27 +88,12 @@ function Registration() {
         contact_number: contactNumber
       }));
       window.location.assign("face_capture.html");
-    } catch (reason) {
-      setError(reason.message || "Registration could not be completed.");
-      setBusy(false);
+    } catch (error) {
+      message.textContent = error.message || "Registration could not be completed.";
+      submit.disabled = false;
+      submit.textContent = "Continue to camera";
     }
-  }
-
-  return h("main", {className: "shell"},
-    h("section", {className: "card", "aria-labelledby": "page-title"},
-      h("div", {className: "brand-mark", "aria-hidden": true}, "40"),
-      h("h1", {id: "page-title"}, "Register student"),
-      h("p", {className: "subtitle"}, "Enter your details to begin face capture."),
-      h("form", {onSubmit: submit},
-        h(Field, {id: "name", label: "Full name", autoComplete: "name", maxLength: 100}),
-        h(Field, {id: "usn", label: "USN", autoComplete: "off", maxLength: 64, placeholder: "Example: 4SN23CS001"}),
-        h(Field, {id: "email", label: "Email address", type: "email", autoComplete: "email", maxLength: 254}),
-        h(Field, {id: "contact_number", label: "Contact number", type: "tel", inputMode: "numeric", autoComplete: "tel", pattern: "[0-9]{10}", maxLength: 10}),
-        h("p", {className: "message", role: "alert", "aria-live": "polite"}, error),
-        h("button", {type: "submit", disabled: busy}, busy ? "Registering…" : "Continue to camera")
-      )
-    )
-  );
+  });
 }
 
 function getPrompt(index) {
@@ -83,46 +104,85 @@ function getPrompt(index) {
   return "Tilt your head slightly down";
 }
 
-function Capture() {
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
-  const framesRef = useRef([]);
-  const busyRef = useRef(false);
-  const timerRef = useRef(null);
-  const [count, setCount] = useState(0);
-  const [facingMode, setFacingMode] = useState("user");
-  const [prompt, setPrompt] = useState(getPrompt(0));
-  const [status, setStatus] = useState("Requesting camera access…");
-  const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState("");
-  const [complete, setComplete] = useState(false);
-  const [switching, setSwitching] = useState(false);
-  const [owner, setOwner] = useState(null);
-
+async function renderCapture() {
   const usn = (localStorage.getItem("registeredUSN") || "").trim().toUpperCase();
+  let owner = null;
+  try {
+    owner = JSON.parse(sessionStorage.getItem("faceCaptureOwner") || "null");
+  } catch {
+    owner = null;
+  }
 
-  useEffect(() => {
-    try { setOwner(JSON.parse(sessionStorage.getItem("faceCaptureOwner") || "null")); }
-    catch { setOwner(null); }
-  }, []);
+  document.getElementById("root").innerHTML = `
+    <main class="capture-shell">
+      <section class="capture-card" aria-labelledby="capture-title">
+        <header class="capture-header">
+          <div>
+            <p class="eyebrow">Automated capture</p>
+            <h1 id="capture-title">${owner?.name ? `Hi, ${escapeHtml(owner.name)}` : "Face capture"}</h1>
+          </div>
+          <button id="cameraSwitch" class="secondary-button" type="button">Use rear camera</button>
+        </header>
+        <div class="camera-frame">
+          <video id="captureVideo" autoplay muted playsinline></video>
+          <div id="cameraPrompt" class="camera-prompt">Look straight ahead</div>
+        </div>
+        <div class="progress-header">
+          <strong id="captureCount">Captured: 0 / ${IMAGE_COUNT}</strong>
+          <span id="uploadStatus"></span>
+        </div>
+        <div id="progressTrack" class="progress-track" role="progressbar" aria-label="Capture progress" aria-valuemin="0" aria-valuemax="${IMAGE_COUNT}" aria-valuenow="0">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+        <p id="captureMessage" class="capture-message" role="status" aria-live="polite">Requesting camera access…</p>
+        <button id="retryUpload" class="retry-button" type="button" hidden>Retry upload</button>
+      </section>
+    </main>`;
+
+  if (!usn || !owner) {
+    document.getElementById("captureMessage").textContent = "Registration details are missing. Please register again.";
+    return;
+  }
+
+  const video = document.getElementById("captureVideo");
+  const switchButton = document.getElementById("cameraSwitch");
+  const prompt = document.getElementById("cameraPrompt");
+  const message = document.getElementById("captureMessage");
+  const countText = document.getElementById("captureCount");
+  const uploadStatus = document.getElementById("uploadStatus");
+  const progressFill = document.getElementById("progressFill");
+  const progressTrack = document.getElementById("progressTrack");
+  const retryButton = document.getElementById("retryUpload");
+
+  let facingMode = "user";
+  let stream = null;
+  let timer = null;
+  let captureBusy = false;
+  let uploading = false;
+  const frames = [];
+
+  function updateCount(count) {
+    countText.textContent = `Captured: ${count} / ${IMAGE_COUNT}`;
+    progressFill.style.width = `${count / IMAGE_COUNT * 100}%`;
+    progressTrack.setAttribute("aria-valuenow", String(count));
+  }
 
   async function openCamera(mode) {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera access is not available in this browser.");
-    if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
-    const stream = await navigator.mediaDevices.getUserMedia({
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Camera access is not available in this browser.");
+    }
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    stream = await navigator.mediaDevices.getUserMedia({
       video: {facingMode: {ideal: mode}, width: {ideal: 1280}, height: {ideal: 720}},
       audio: false
     });
-    streamRef.current = stream;
-    if (videoRef.current) {
-      videoRef.current.srcObject = stream;
-      await videoRef.current.play();
-    }
+    video.srcObject = stream;
+    video.classList.toggle("mirrored", mode === "user");
+    await video.play();
   }
 
   function makeJpeg() {
-    const video = videoRef.current;
-    if (!video || video.readyState < 2 || !video.videoWidth) return Promise.resolve(null);
+    if (!video.readyState || video.readyState < 2 || !video.videoWidth) return Promise.resolve(null);
     const canvas = document.createElement("canvas");
     canvas.width = Math.min(video.videoWidth, 1280);
     canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
@@ -135,13 +195,14 @@ function Capture() {
     return new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.88));
   }
 
-  async function finishUploads(frames, currentOwner, studentUSN) {
-    setUploading(true);
-    setStatus("Preparing secure uploads…");
-    setUploadError("");
+  async function finishUploads() {
+    if (uploading) return;
+    uploading = true;
+    retryButton.hidden = true;
     try {
-      const credentials = {email: currentOwner.email, mobile: currentOwner.mobile || currentOwner.contact_number};
-      const signed = await apiJson(`/automated-capture/${encodeURIComponent(studentUSN)}/upload-urls`, {
+      message.textContent = "Preparing secure uploads…";
+      const credentials = {email: owner.email, mobile: owner.mobile || owner.contact_number};
+      const signed = await apiJson(`/automated-capture/${encodeURIComponent(usn)}/upload-urls`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(credentials)
@@ -149,145 +210,111 @@ function Capture() {
       const {createClient} = await import("https://esm.sh/@supabase/supabase-js@2");
       const config = await apiJson("/public-config");
       const supabase = createClient(config.supabase_url, config.supabase_publishable_key);
-      setStatus("Uploading your images securely…");
+
       let uploaded = 0;
       const workers = Array.from({length: 4}, async (_, workerIndex) => {
         for (let index = workerIndex; index < frames.length; index += 4) {
           const item = signed.uploads[index];
           const {error} = await supabase.storage.from(signed.bucket).uploadToSignedUrl(
-            item.path, item.token, frames[index], {contentType: "image/jpeg", upsert: false}
+            item.path,
+            item.token,
+            frames[index],
+            {contentType: "image/jpeg", upsert: false}
           );
           if (error) throw new Error(`Image ${index + 1} could not be uploaded: ${error.message}`);
           uploaded += 1;
-          setStatus(`Uploading your images… ${uploaded} / ${IMAGE_COUNT}`);
+          uploadStatus.textContent = "Uploading";
+          message.textContent = `Uploading your images… ${uploaded} / ${IMAGE_COUNT}`;
         }
       });
       await Promise.all(workers);
-      await apiJson(`/automated-capture/${encodeURIComponent(studentUSN)}/complete`, {
+
+      await apiJson(`/automated-capture/${encodeURIComponent(usn)}/complete`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(credentials)
       });
-      setComplete(true);
-      setStatus("All images uploaded successfully.");
-    } catch (reason) {
-      setUploadError(reason.message || "Upload did not complete.");
-      setStatus("Upload needs attention. Your captured frames are still available to retry.");
+
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      document.getElementById("root").innerHTML = `
+        <main class="shell">
+          <section class="success-card">
+            <div class="success-icon" aria-hidden="true">✓</div>
+            <p class="eyebrow">Dataset complete</p>
+            <h1>Thank you</h1>
+            <p>All 40 images for ${escapeHtml(usn)} were uploaded successfully.</p>
+            <button id="nextStudent" type="button">Register next student</button>
+          </section>
+        </main>`;
+      document.getElementById("nextStudent").addEventListener("click", () => {
+        localStorage.removeItem("registeredUSN");
+        sessionStorage.removeItem("faceCaptureOwner");
+        window.location.assign("index.html");
+      });
+    } catch (error) {
+      message.textContent = error.message || "Upload did not complete.";
+      retryButton.hidden = false;
     } finally {
-      setUploading(false);
+      uploading = false;
     }
   }
 
-  useEffect(() => {
-    let cancelled = false;
-    async function begin() {
-      if (!usn || !owner) {
-        setStatus("Registration details are missing. Please register again.");
-        return;
-      }
+  try {
+    await openCamera("user");
+    message.textContent = "Hold naturally while the camera captures your images.";
+    timer = window.setInterval(async () => {
+      if (captureBusy || frames.length >= IMAGE_COUNT) return;
+      captureBusy = true;
       try {
-        await openCamera("user");
-        if (cancelled) return;
-        setStatus("Hold naturally while the camera captures your images.");
-        timerRef.current = window.setInterval(async () => {
-          if (busyRef.current || framesRef.current.length >= IMAGE_COUNT) return;
-          busyRef.current = true;
-          try {
-            const blob = await makeJpeg();
-            if (!blob) return;
-            const next = framesRef.current.length;
-            framesRef.current.push(blob);
-            setCount(next + 1);
-            setPrompt(getPrompt(next));
-            if (next + 1 === IMAGE_COUNT) {
-              window.clearInterval(timerRef.current);
-              if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
-              await finishUploads(framesRef.current, owner, usn);
-            }
-          } catch (reason) {
-            window.clearInterval(timerRef.current);
-            setStatus(reason.message || "Could not capture a camera frame.");
-          } finally {
-            busyRef.current = false;
-          }
-        }, CAPTURE_INTERVAL_MS);
-      } catch (reason) {
-        setStatus(reason.name === "NotAllowedError"
-          ? "Camera permission was denied. Allow camera access and reload this page."
-          : reason.message || "Could not start the camera.");
-      }
-    }
-    if (owner !== null) void begin();
-    return () => {
-      cancelled = true;
-      if (timerRef.current) window.clearInterval(timerRef.current);
-      if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
-    };
-  }, [owner]);
+        const blob = await makeJpeg();
+        if (!blob) return;
+        const index = frames.length;
+        frames.push(blob);
+        updateCount(index + 1);
+        prompt.textContent = getPrompt(index);
 
-  async function switchCamera() {
+        if (index + 1 === IMAGE_COUNT) {
+          window.clearInterval(timer);
+          if (stream) stream.getTracks().forEach(track => track.stop());
+          await finishUploads();
+        }
+      } catch (error) {
+        window.clearInterval(timer);
+        message.textContent = error.message || "Could not capture a camera frame.";
+      } finally {
+        captureBusy = false;
+      }
+    }, CAPTURE_INTERVAL_MS);
+  } catch (error) {
+    message.textContent = error.name === "NotAllowedError"
+      ? "Camera permission was denied. Allow camera access and reload this page."
+      : error.message || "Could not start the camera.";
+  }
+
+  switchButton.addEventListener("click", async () => {
     const next = facingMode === "user" ? "environment" : "user";
-    setSwitching(true);
+    switchButton.disabled = true;
     try {
       await openCamera(next);
-      setFacingMode(next);
-    } catch (reason) {
-      setStatus(reason.message || "Could not switch camera.");
+      facingMode = next;
+      switchButton.textContent = next === "user" ? "Use rear camera" : "Use front camera";
+    } catch (error) {
+      message.textContent = error.message || "Could not switch camera.";
     } finally {
-      setSwitching(false);
+      switchButton.disabled = false;
     }
-  }
+  });
 
-  function retryUpload() {
-    if (owner && framesRef.current.length === IMAGE_COUNT && !uploading) {
-      void finishUploads(framesRef.current, owner, usn);
-    }
-  }
+  retryButton.addEventListener("click", finishUploads);
 
-  function nextStudent() {
-    localStorage.removeItem("registeredUSN");
-    sessionStorage.removeItem("faceCaptureOwner");
-    window.location.assign("index.html");
-  }
-
-  if (complete) return h("main", {className: "shell"},
-    h("section", {className: "success-card"},
-      h("div", {className: "success-icon", "aria-hidden": true}, "✓"),
-      h("p", {className: "eyebrow"}, "Dataset complete"),
-      h("h1", null, "Thank you"),
-      h("p", null, `All 40 images for ${usn} were uploaded successfully.`),
-      h("button", {type: "button", onClick: nextStudent}, "Register next student")
-    )
-  );
-
-  return h("main", {className: "capture-shell"},
-    h("section", {className: "capture-card", "aria-labelledby": "capture-title"},
-      h("header", {className: "capture-header"},
-        h("div", null,
-          h("p", {className: "eyebrow"}, "Automated capture"),
-          h("h1", {id: "capture-title"}, owner?.name ? `Hi, ${owner.name}` : "Face capture")
-        ),
-        h("button", {className: "secondary-button", type: "button", onClick: switchCamera, disabled: switching || uploading}, switching ? "Switching…" : facingMode === "user" ? "Use rear camera" : "Use front camera")
-      ),
-      h("div", {className: "camera-frame"},
-        h("video", {ref: videoRef, autoPlay: true, muted: true, playsInline: true, className: facingMode === "user" ? "mirrored" : ""}),
-        h("div", {className: "camera-prompt"}, prompt)
-      ),
-      h("div", {className: "progress-header"},
-        h("strong", null, `Captured: ${count} / ${IMAGE_COUNT}`),
-        h("span", null, uploading ? "Uploading" : "")
-      ),
-      h("div", {className: "progress-track", role: "progressbar", "aria-label": "Capture progress", "aria-valuemin": 0, "aria-valuemax": IMAGE_COUNT, "aria-valuenow": count},
-        h("div", {className: "progress-fill", style: {width: `${count / IMAGE_COUNT * 100}%`}})
-      ),
-      h("p", {className: "capture-message", role: "status", "aria-live": "polite"}, status),
-      uploadError ? h("button", {type: "button", className: "retry-button", onClick: retryUpload, disabled: uploading}, uploading ? "Retrying…" : "Retry upload") : null
-    )
-  );
+  window.addEventListener("pagehide", () => {
+    if (timer) window.clearInterval(timer);
+    if (stream) stream.getTracks().forEach(track => track.stop());
+  }, {once: true});
 }
 
-function App() {
-  return window.location.pathname.endsWith("face_capture.html") ? h(Capture) : h(Registration);
+if (window.location.pathname.endsWith("face_capture.html")) {
+  void renderCapture();
+} else {
+  renderRegistration();
 }
-
-createRoot(document.getElementById("root")).render(h(App));
