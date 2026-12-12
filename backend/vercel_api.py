@@ -451,19 +451,33 @@ def face_capture_status(usn: str, request: CaptureOwnerRequest):
 
 @app.post("/face-capture/{usn}/registration-status")
 def face_registration_status(usn: str, request: CaptureOwnerRequest):
-    """Fast ownership and prior-video check used to gate the camera button."""
+    """Check whether this student has a completed video submission."""
     usn = _normalized_usn(usn)
     _capture_owner(usn, request.email, request.mobile)
     folder = f"raw_videos/original_recordings/{_storage_folder(usn)}"
     try:
-        files = get_supabase().storage.from_(STORAGE_BUCKET).list(folder) or []
+        db = get_supabase()
+        files = db.storage.from_(STORAGE_BUCKET).list(folder) or []
+        sessions = db.table("video_sessions").select(
+            "raw_video_path,processing_status"
+        ).eq("usn", usn).execute().data or []
     except Exception as error:
         raise HTTPException(status_code=503, detail="Could not check this student's video submission") from error
+    session_by_name = {
+        row.get("raw_video_path", "").rsplit("/", 1)[-1]: row.get("processing_status")
+        for row in sessions
+    }
+    completed_statuses = {"uploaded", "processing", "splitting", "classifying", "completed"}
     video_names = [
         item.get("name", "") for item in files
         if item.get("name", "").lower().endswith((".webm", ".mp4"))
     ]
-    submitted = bool(video_names)
+    submitted = any(
+        session_by_name.get(name) in completed_statuses
+        # Older submissions predate video_sessions; preserve their lockout.
+        or name not in session_by_name
+        for name in video_names
+    )
     return {
         "usn": usn,
         "video_submitted": submitted,
@@ -513,10 +527,27 @@ def create_video_session(usn: str, request: VideoSessionRequest):
     _capture_owner(usn, request.email, request.mobile)
     folder = f"raw_videos/original_recordings/{_storage_folder(usn)}"
     try:
-        existing_videos = get_supabase().storage.from_(STORAGE_BUCKET).list(folder) or []
+        db = get_supabase()
+        existing_videos = db.storage.from_(STORAGE_BUCKET).list(folder) or []
+        sessions = db.table("video_sessions").select(
+            "raw_video_path,processing_status"
+        ).eq("usn", usn).execute().data or []
     except Exception as error:
         raise HTTPException(status_code=503, detail="Could not check this student's video submission") from error
-    if any(item.get("name", "").lower().endswith((".webm", ".mp4")) for item in existing_videos):
+    session_by_name = {
+        row.get("raw_video_path", "").rsplit("/", 1)[-1]: row.get("processing_status")
+        for row in sessions
+    }
+    completed_statuses = {"uploaded", "processing", "splitting", "classifying", "completed"}
+    submitted_videos = [
+        item.get("name", "") for item in existing_videos
+        if item.get("name", "").lower().endswith((".webm", ".mp4"))
+        and (
+            session_by_name.get(item.get("name", "")) in completed_statuses
+            or item.get("name", "") not in session_by_name
+        )
+    ]
+    if submitted_videos:
         raise HTTPException(status_code=409, detail="This student has already submitted a video")
     if not re.fullmatch(r"[a-f0-9-]{32,36}", request.session_id):
         raise HTTPException(status_code=400, detail="Invalid recording session ID")
@@ -555,10 +586,22 @@ def complete_video_session(usn: str, request: VideoCompleteRequest, background_t
         files = db.storage.from_(STORAGE_BUCKET).list(folder) or []
         if not any(item.get("name") == path.split("/")[-1] for item in files):
             raise HTTPException(status_code=400, detail="Original video is not present in private storage")
-        if any(
-            item.get("name", "") != path.split("/")[-1]
+        other_video_names = {
+            item.get("name", "") for item in files
+            if item.get("name", "") != path.split("/")[-1]
             and item.get("name", "").lower().endswith((".webm", ".mp4"))
-            for item in files
+        }
+        other_sessions = db.table("video_sessions").select(
+            "raw_video_path,processing_status"
+        ).eq("usn", usn).execute().data or []
+        other_statuses = {
+            row.get("raw_video_path", "").rsplit("/", 1)[-1]: row.get("processing_status")
+            for row in other_sessions
+        }
+        completed_statuses = {"uploaded", "processing", "splitting", "classifying", "completed"}
+        if any(
+            other_statuses.get(name) in completed_statuses or name not in other_statuses
+            for name in other_video_names
         ):
             db.storage.from_(STORAGE_BUCKET).remove([path])
             db.table("video_sessions").update({
