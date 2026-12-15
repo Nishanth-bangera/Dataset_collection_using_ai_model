@@ -9,8 +9,6 @@
 *.sqlite3
 
 # ── Student data (faces, personal info) – NEVER commit ────────────────────────
-student_datasets/
-backend/student_datasets/
 
 # ── Python ────────────────────────────────────────────────────────────────────
 __pycache__/
@@ -42,6 +40,5 @@ desktop.ini
 tmp/
 temp/
 
-# Nested development repository and private collected records
-/AI-based-attedence-integrity-system-using-edge-method/
+
 
